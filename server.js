@@ -43,17 +43,30 @@ app.get('/health', (_req, res) => {
 });
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
+const SPATIAL_QUERY_CACHE_LIMIT = 256;
+
 class SpatialGrid {
-  constructor(cellSize) {
+  constructor(cellSize, cacheQueries) {
     this.cellSize = cellSize;
     this.cells = new Map();
+    this.rectQueryCache = cacheQueries ? new Map() : null;
+    this.rawQueryCache = cacheQueries ? new Map() : null;
   }
 
-  clear() { this.cells.clear(); }
+  clear() {
+    this.cells.clear();
+    this.invalidateQueryCaches();
+  }
+
+  invalidateQueryCaches() {
+    if (this.rectQueryCache) this.rectQueryCache.clear();
+    if (this.rawQueryCache) this.rawQueryCache.clear();
+  }
 
   key(cx, cy) { return cx + ',' + cy; }
 
   insertAABB(entity, minX, minY, maxX, maxY) {
+    this.invalidateQueryCaches();
     const size = this.cellSize;
     const x0 = Math.floor(minX / size);
     const x1 = Math.floor(maxX / size);
@@ -80,6 +93,11 @@ class SpatialGrid {
     const x1 = Math.floor((x + w) / size);
     const y0 = Math.floor(y / size);
     const y1 = Math.floor((y + h) / size);
+    const cacheKey = x0 + ',' + y0 + ',' + x1 + ',' + y1;
+    if (this.rectQueryCache) {
+      const cached = this.rectQueryCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const found = new Map();
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
@@ -90,7 +108,11 @@ class SpatialGrid {
         }
       }
     }
-    return [...found.values()];
+    const result = [...found.values()];
+    if (this.rectQueryCache && this.rectQueryCache.size < SPATIAL_QUERY_CACHE_LIMIT) {
+      this.rectQueryCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   queryCircle(x, y, r) { return this.queryRect(x - r, y - r, r * 2, r * 2); }
@@ -103,6 +125,11 @@ class SpatialGrid {
     const x1 = Math.floor((x + r) / size);
     const y0 = Math.floor((y - r) / size);
     const y1 = Math.floor((y + r) / size);
+    const cacheKey = x0 + ',' + y0 + ',' + x1 + ',' + y1;
+    if (this.rawQueryCache) {
+      const cached = this.rawQueryCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const out = [];
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
@@ -110,6 +137,9 @@ class SpatialGrid {
         if (!cell) continue;
         for (let i = 0; i < cell.length; i++) out.push(cell[i]);
       }
+    }
+    if (this.rawQueryCache && this.rawQueryCache.size < SPATIAL_QUERY_CACHE_LIMIT) {
+      this.rawQueryCache.set(cacheKey, out);
     }
     return out;
   }
@@ -129,7 +159,8 @@ const pickups = new Map();
 const summons = new Map();
 const squads = new Map();
 const combatEvents = [];
-const dynamicGrid = new SpatialGrid(420);
+const dynamicGrid = new SpatialGrid(420, true);
+const pickupPlayerGrid = new SpatialGrid(420);
 
 // ---------------------------------------------------------------------------
 // Accounts: signup / login with salted password hashes and saved progress.
@@ -2980,7 +3011,18 @@ function updateSummons(dt) {
 }
 
 function updatePickups(dt) {
-  for (const pickup of [...pickups.values()]) {
+  const pickupList = [...pickups.values()];
+  if (!pickupList.length) return;
+  pickupPlayerGrid.clear();
+  let maxPickupRadius = 32;
+  const playerOrder = new Map();
+  for (const player of players.values()) {
+    if (!player.alive) continue;
+    playerOrder.set(player, playerOrder.size);
+    pickupPlayerGrid.insert(player, player.x, player.y);
+    maxPickupRadius = Math.max(maxPickupRadius, 70 * (player.mods.pickupMultiplier || 1));
+  }
+  for (const pickup of pickupList) {
     pickup.ttl -= dt;
     if (pickup.ttl <= 0) { pickups.delete(pickup.id); continue; }
     pickup.x += pickup.vx * dt;
@@ -2988,8 +3030,11 @@ function updatePickups(dt) {
     pickup.vx *= Math.max(0, 1 - dt * 4);
     pickup.vy *= Math.max(0, 1 - dt * 4);
     let collected = false;
-    for (const player of players.values()) {
-      if (!player.alive) continue;
+    const nearbyPlayers = pickupPlayerGrid.queryCircleRaw(pickup.x, pickup.y, maxPickupRadius);
+    if (nearbyPlayers.length > 1) {
+      nearbyPlayers.sort((a, b) => playerOrder.get(a) - playerOrder.get(b));
+    }
+    for (const player of nearbyPlayers) {
       if (!canSeePickup(player, pickup)) continue;
       // Bots politely wait 2.5s before vacuuming up a squadmate's drop, so a
       // human always gets first chance to grab loot they earned.
