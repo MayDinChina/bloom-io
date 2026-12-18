@@ -14,8 +14,8 @@ Open `http://localhost:3000`.
 ## Launch from GitHub Pages
 
 - GitHub Pages launcher: <https://maydinchina.github.io/bloom-io/>
-- The launcher opens the local game server at `http://localhost:3000/`. It works on this computer while the server is running with `npm start`.
-- To make the game available to other people, create a Render Blueprint from this repository and use `render.yaml`. The free service may take a little time to wake when opened after being idle; update `docs/index.html` to point to the deployed service URL.
+- The launcher opens the live game server at <https://bloom-io.onrender.com/>.
+- The free Render service may take a little time to wake after being idle.
 - `.github/workflows/pages.yml` publishes the launcher to GitHub Pages when changes are pushed to `main`.
 
 ## Controls
