@@ -1,0 +1,52 @@
+HOW TO PUBLISH bloom.io WITHOUT GITHUB
+=======================================
+
+The game needs its Node server running 24/7 for strangers to play at a link.
+Static-only hosts (Netlify, Vercel, itch.io web) cannot run it by themselves.
+
+---------------------------------------------------------------
+OPTION A (easiest, free, temporary link - needs your PC on)
+---------------------------------------------------------------
+1. Start the game as usual: double-click START-GAME.bat (or: npm start).
+2. Open a SECOND terminal in the game folder and run:
+       npx localtunnel --port 3000
+3. It prints a public link like https://happy-fox-42.loca.lt
+   Send that link to anyone - they can play in their browser.
+4. Notes: the link changes every run, your PC must stay on with the server
+   running, and the first visitor may see a "click to continue" warning page.
+
+---------------------------------------------------------------
+OPTION B (free account, persistent link - Replit)
+---------------------------------------------------------------
+1. Go to replit.com and make a free account.
+2. Dashboard -> "+ Create Replit" -> "Import from zip" (or upload files)
+   and choose bloom-io-github.zip from this project.
+3. Press Run. Replit installs dependencies and starts the server
+   (package.json already has "start": "node server.js").
+4. Replit gives you a public URL like https://bloom-io.yourname.repl.co
+   Share that. Free repls sleep when idle and wake on the next visit;
+   the world/bots restart on wake, but saved accounts stay in the files.
+
+---------------------------------------------------------------
+OPTION C (proper hosting - Fly.io, tiny cost after trial)
+---------------------------------------------------------------
+1. Install Fly CLI: https://fly.io/docs/flyctl/installing/
+2. Run:  fly auth login
+3. In this folder, make sure the app name in fly.toml is free/unique, then:
+       fly launch --no-deploy
+       fly deploy
+4. Fly prints your public https://bloom-io.fly.dev link.
+   (Dockerfile + fly.toml are already in this folder - nothing else needed.
+    Saved accounts live in the container filesystem, so they reset if the
+    machine is fully replaced; attach a Fly Volume for permanent saves.)
+
+---------------------------------------------------------------
+OPTION D (no hosting - downloadable game, e.g. itch.io)
+---------------------------------------------------------------
+1. Go to itch.io, upload bloom.io.zip as a downloadable Windows/zip file
+   (price: free).
+2. Players download, unzip, and double-click START-GAME.bat.
+   Each player runs their own copy (single-player + bots + LAN friends).
+
+Choosing: friends today -> A. A link that stays yours -> B. Always-online
+real server -> C. Sharing the game file itself -> D.

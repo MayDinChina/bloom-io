@@ -1,0 +1,12 @@
+# Render Blueprint - only used if you later connect a git repo to Render.
+# Without a repo, use the Replit or Fly.io steps in PUBLISH.txt instead.
+services:
+  - type: web
+    name: bloom-io
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production

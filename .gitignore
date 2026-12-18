@@ -1,0 +1,16 @@
+# Installed by "npm install" on each machine - never upload these
+node_modules/
+
+# Player accounts and saves (password hashes, login tokens, progress)
+data/*
+!data/.gitkeep
+
+# Local export copy and zip (the repo root IS the source)
+dist/
+bloom.io.zip
+
+# Misc
+*.log
+.env
+.DS_Store
+Thumbs.db
