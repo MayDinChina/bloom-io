@@ -1,5 +1,4 @@
-# Render Blueprint - only used if you later connect a git repo to Render.
-# Without a repo, use the Replit or Fly.io steps in PUBLISH.txt instead.
+# Render Blueprint for deploying the bloom.io game server.
 services:
   - type: web
     name: bloom-io
