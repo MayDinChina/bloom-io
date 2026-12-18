@@ -30,7 +30,7 @@
     selfRender: null,
     lastSelfHp: null,
     hurtFlash: 0,
-    inventory: { active: Array(10).fill(null), reserve: Array(100).fill(null), selected: 0, unlocked: 3, craftLuck: 0 },
+    inventory: { active: Array(10).fill(null), reserve: Array(B.PLAYER.HOTBAR_RESERVE).fill(null), selected: 0, unlocked: 3, craftLuck: 0 },
     inventoryOpen: false,
     selectedInvUid: null,
     invFilters: { query: '', rarity: -1, category: 'all', sort: 'rarityDesc', grouped: true },
@@ -1124,7 +1124,7 @@
     const owned = state.inventory.active.filter(Boolean).length + state.inventory.reserve.filter(Boolean).length;
     $('inventory-count').textContent = owned;
     const backpackCountEl = $('backpack-count');
-    if (backpackCountEl) backpackCountEl.textContent = state.inventory.reserve.filter(Boolean).length + ' owned · ' + B.PLAYER.INVENTORY_RESERVE + ' slots';
+    if (backpackCountEl) backpackCountEl.textContent = state.inventory.reserve.filter(Boolean).length + ' owned · Unlimited capacity';
     $('inventory-unlocked').textContent = state.inventory.unlocked + ' / 10 SLOTS UNLOCKED';
 
     state.inventory.active.forEach((petal, index) => {

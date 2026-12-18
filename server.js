@@ -249,9 +249,14 @@ function applySaveData(player, save) {
   };
   if (Array.isArray(save.active) || Array.isArray(save.reserve)) {
     player.active = new Array(B.PLAYER.INVENTORY_ACTIVE).fill(null);
-    player.reserve = new Array(B.PLAYER.INVENTORY_RESERVE).fill(null);
+    const savedReserve = Array.isArray(save.reserve) ? save.reserve : [];
+    let lastSavedSlot = -1;
+    for (let i = savedReserve.length - 1; i >= 0; i--) {
+      if (savedReserve[i]) { lastSavedSlot = i; break; }
+    }
+    player.reserve = new Array(Math.max(B.PLAYER.HOTBAR_RESERVE, lastSavedSlot + 1)).fill(null);
     (save.active || []).slice(0, B.PLAYER.INVENTORY_ACTIVE).forEach((entry, index) => { player.active[index] = revive(entry); });
-    (save.reserve || []).slice(0, B.PLAYER.INVENTORY_RESERVE).forEach((entry, index) => { player.reserve[index] = revive(entry); });
+    savedReserve.slice(0, lastSavedSlot + 1).forEach((entry, index) => { player.reserve[index] = revive(entry); });
   }
 }
 
@@ -494,7 +499,7 @@ function createPlayer(socket, name, color, saveData = null) {
     petalAngle: Math.random() * Math.PI * 2,
     orbitDirection: 1,
     active: new Array(B.PLAYER.INVENTORY_ACTIVE).fill(null),
-    reserve: new Array(B.PLAYER.INVENTORY_RESERVE).fill(null),
+    reserve: new Array(B.PLAYER.HOTBAR_RESERVE).fill(null),
     selected: 0,
     accountName: null,
     squadId: null,
@@ -562,11 +567,8 @@ function addPetalToInventory(player, petalId, rarityIndex) {
   for (let i = 0; i < player.reserve.length; i++) {
     if (!player.reserve[i]) { player.reserve[i] = petal; return true; }
   }
-  const unlocked = B.getUnlockedSlots(player.level);
-  for (let i = 0; i < unlocked; i++) {
-    if (!player.active[i]) { player.active[i] = petal; return true; }
-  }
-  return false;
+  player.reserve.push(petal);
+  return true;
 }
 
 function serializePetal(petal) {
@@ -3080,7 +3082,7 @@ function createBots() {
         lastDamageTime: -99, attack: false, defense: false, wasAttack: false, wasDefense: false,
         petalAngle: Math.random() * Math.PI * 2, orbitDirection: 1,
         active: new Array(B.PLAYER.INVENTORY_ACTIVE).fill(null),
-        reserve: new Array(B.PLAYER.INVENTORY_RESERVE).fill(null),
+        reserve: new Array(B.PLAYER.HOTBAR_RESERVE).fill(null),
         selected: 0, squadId: null, kills: 0, deaths: 0, bossKills: 0, craftLuck: 0,
         spongeStored: 0, acidAccumulator: 0, burnUntil: 0, burnDps: 0,
         poisonUntil: 0, poisonDps: 0, leechUntil: 0, leechDps: 0,

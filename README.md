@@ -34,7 +34,7 @@ Open `http://localhost:3000`.
 
 - **64,000 x 64,000** giant world with **10 portal-connected biomes**: Garden, Meadow, Desert, Jungle, Tundra, Ocean, Volcano, Sewers, Void and Crystal.
 - Zone difficulty rules the loot: Garden spawns Commons, Crystal spawns Mythic, Ultra and Super creatures. Portals around the Garden hub (plus ring portals between biomes) connect everything.
-- **250 petals** (50 originals + 200 elemental variants) and **150 mobs** (50 originals + 100 new biome creatures). Every kill drops walk-over petal loot into your 100-slot backpack.
+- **250 petals** (50 originals + 200 elemental variants) and **150 mobs** (50 originals + 100 new biome creatures). Every kill drops walk-over petal loot into your unlimited backpack.
 - **40 AI flower bots** live in every biome: three form a ready squad and a fourth loner can be invited, so you can always find a squadmate — even in the Void.
 - **Super boss events** fire regularly: strong bots race through portals to the spawn. Anyone who deals **10% or more of a boss's health** gets guaranteed boss-rarity loot.
 - Art is pre-rendered into chunky **64x64 pixel sprites** and blitted big with nearest-neighbour scaling.
