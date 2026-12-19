@@ -73,18 +73,33 @@ class SpatialGrid {
     this.cells = new Map();
     this.rectQueryCache = cacheQueries ? new Map() : null;
     this.rawQueryCache = cacheQueries ? new Map() : null;
+    this.cellPool = [];
+    this.queryArrayPool = [];
     this._uid = ++spatialGridUid;
     this._stampCounter = 0;
   }
 
   clear() {
+    for (const cell of this.cells.values()) {
+      cell.length = 0;
+      if (this.cellPool.length < 512) this.cellPool.push(cell);
+    }
     this.cells.clear();
     this.invalidateQueryCaches();
   }
 
+  recycleQueryCache(cache) {
+    if (!cache) return;
+    for (const list of cache.values()) {
+      list.length = 0;
+      if (this.queryArrayPool.length < 512) this.queryArrayPool.push(list);
+    }
+    cache.clear();
+  }
+
   invalidateQueryCaches() {
-    if (this.rectQueryCache) this.rectQueryCache.clear();
-    if (this.rawQueryCache) this.rawQueryCache.clear();
+    this.recycleQueryCache(this.rectQueryCache);
+    this.recycleQueryCache(this.rawQueryCache);
   }
 
   // NOTE: inserts do not invalidate query caches. Callers rebuild via
@@ -99,7 +114,7 @@ class SpatialGrid {
       for (let cy = y0; cy <= y1; cy++) {
         const k = cx * 8192 + cy;
         let cell = this.cells.get(k);
-        if (!cell) { cell = []; this.cells.set(k, cell); }
+        if (!cell) { cell = this.cellPool.pop() || []; this.cells.set(k, cell); }
         cell.push(entity);
       }
     }
@@ -123,7 +138,8 @@ class SpatialGrid {
       if (cached) return cached;
     }
     const stamp = this._uid * 4294967296 + (++this._stampCounter);
-    const result = [];
+    const result = this.queryArrayPool.pop() || [];
+    result.length = 0;
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
         const cell = this.cells.get(cx * 8192 + cy);
@@ -185,7 +201,8 @@ class SpatialGrid {
       const cached = this.rawQueryCache.get(cacheKey);
       if (cached) return cached;
     }
-    const out = [];
+    const out = this.queryArrayPool.pop() || [];
+    out.length = 0;
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
         const cell = this.cells.get(cx * 8192 + cy);
