@@ -7,7 +7,7 @@
 
   const $ = id => document.getElementById(id);
   const canvas = $('game-canvas');
-  const ctx = canvas.getContext('2d');
+  let ctx = canvas.getContext('2d');
   const minimap = $('minimap');
   const minimapCtx = minimap.getContext('2d');
   // Same-origin when served by the game server; when the exported index.html is
@@ -16,8 +16,10 @@
     ? io('http://localhost:3000')
     : io();
   const TAU = Math.PI * 2;
-  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const DPR = Math.max(1, Math.min(1.5, window.devicePixelRatio || 1));
   const worldStatics = B.generateWorldStatics(B.STATIC_WORLD_SEED);
+  const groundTileCache = new Map();
+  const GROUND_TILE_CACHE_LIMIT = 2048;
 
   const state = {
     connected: false,
@@ -61,6 +63,7 @@
     lastInputAt: 0,
     deathVisible: false,
     respawnIn: 0,
+    respawnDeadline: 0,
     particles: [],
     texts: [],
     minimapCache: null
@@ -417,12 +420,14 @@
   socket.on('death', data => {
     state.deathVisible = true;
     state.respawnIn = data.respawnIn || B.PLAYER.RESPAWN_TIME;
+    state.respawnDeadline = performance.now() + state.respawnIn * 1000;
     $('death-overlay').classList.remove('hidden');
     sound.death();
   });
 
   socket.on('respawned', () => {
     state.deathVisible = false;
+    state.respawnDeadline = 0;
     $('death-overlay').classList.add('hidden');
   });
 
@@ -784,13 +789,22 @@
     if (!self) return;
     if (self.alive) {
       state.deathVisible = false;
+      state.respawnDeadline = 0;
       $('death-overlay').classList.add('hidden');
     } else {
       state.deathVisible = true;
-      state.respawnIn = self.respawnIn;
+      if (!state.respawnDeadline) {
+        state.respawnIn = self.respawnIn;
+        state.respawnDeadline = performance.now() + self.respawnIn * 1000;
+      }
       $('death-overlay').classList.remove('hidden');
-      $('respawn-timer').textContent = Math.max(1, Math.ceil(self.respawnIn));
     }
+  }
+
+  function updateRespawnCountdown(now) {
+    if (!state.deathVisible || !state.respawnDeadline) return;
+    state.respawnIn = Math.max(0, (state.respawnDeadline - now) / 1000);
+    $('respawn-timer').textContent = Math.ceil(state.respawnIn);
   }
 
   // -------------------------------------------------------------------------
@@ -1561,14 +1575,34 @@
       for (let tx = startX; tx <= endX; tx++) {
         const x = tx * tile;
         const y = ty * tile;
-        const biome = B.getBiomeAt(x + tile / 2, y + tile / 2);
-        const info = B.BIOMES[biome];
-        const h = hash2(tx, ty, 19);
-        ctx.fillStyle = info.color;
-        ctx.fillRect(x, y, tile + 1, tile + 1);
-        ctx.fillStyle = h > 0.5 ? 'rgba(255,255,255,0.027)' : 'rgba(0,0,0,0.027)';
-        ctx.fillRect(x, y, tile + 1, tile + 1);
-        drawBiomeTile(x, y, tile, biome, tx, ty, h);
+        const key = tx + ',' + ty;
+        let cachedTile = groundTileCache.get(key);
+        if (!cachedTile) {
+          const biome = B.getBiomeAt(x + tile / 2, y + tile / 2);
+          const tileContextCanvas = document.createElement('canvas');
+          tileContextCanvas.width = tile;
+          tileContextCanvas.height = tile;
+          const tileContext = tileContextCanvas.getContext('2d');
+          if (!tileContext) throw new Error('Unable to create cached ground tile canvas.');
+          const mainContext = ctx;
+          ctx = tileContext;
+          try {
+            const h = hash2(tx, ty, 19);
+            ctx.fillStyle = B.BIOMES[biome].color;
+            ctx.fillRect(0, 0, tile + 1, tile + 1);
+            ctx.fillStyle = h > 0.5 ? 'rgba(255,255,255,0.027)' : 'rgba(0,0,0,0.027)';
+            ctx.fillRect(0, 0, tile + 1, tile + 1);
+            drawBiomeTile(0, 0, tile, biome, tx, ty, h);
+          } finally {
+            ctx = mainContext;
+          }
+          if (groundTileCache.size >= GROUND_TILE_CACHE_LIMIT) {
+            groundTileCache.delete(groundTileCache.keys().next().value);
+          }
+          cachedTile = tileContextCanvas;
+          groundTileCache.set(key, cachedTile);
+        }
+        ctx.drawImage(cachedTile, x, y);
       }
     }
   }
@@ -3644,6 +3678,7 @@
       updateCamera(dt);
       updateMouseWorld();
       sendInput(now);
+      updateRespawnCountdown(now);
       updateParticles(dt);
       if (state.hurtFlash > 0) state.hurtFlash = Math.max(0, state.hurtFlash - dt * 2.6);
       render(now, dt);
@@ -3672,7 +3707,7 @@
     });
     $('password-field').classList.toggle('hidden', mode === 'guest');
     $('auth-hint').textContent = mode === 'signup'
-      ? 'Create an account: your level, petals and ring auto-save forever.'
+      ? 'Create an account: progress auto-saves on this server. Render may clear saves when its free server restarts.'
       : 'Welcome back: your saved progress loads automatically.';
     $('play-button').textContent = mode === 'login' ? 'LOG IN' : mode === 'signup' ? 'SIGN UP & PLAY' : 'PLAY';
   }

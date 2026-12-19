@@ -174,9 +174,14 @@ const ACCOUNTS_FILE = process.env.BLOOM_DATA_FILE || path.join(DATA_DIR, 'accoun
 function loadAccounts() {
   try {
     const parsed = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.byName) return parsed;
-  } catch (_) { /* first run: no accounts file yet */ }
-  return { byName: {} };
+    if (!parsed || typeof parsed !== 'object' || !parsed.byName || typeof parsed.byName !== 'object' || Array.isArray(parsed.byName)) {
+      throw new Error('Account save file has an invalid format.');
+    }
+    return parsed;
+  } catch (err) {
+    if (err.code === 'ENOENT') return { byName: {} };
+    throw err;
+  }
 }
 
 const accounts = loadAccounts();
@@ -199,18 +204,19 @@ const accounts = loadAccounts();
     data.v = 2;
     changed = true;
   }
-  if (changed) flushAccounts();
+  if (changed && !flushAccounts()) throw new Error('Unable to write migrated account saves.');
 })();
-let nextAccountSaveAt = 12;
 
 function flushAccounts() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(ACCOUNTS_FILE), { recursive: true });
     const tempFile = ACCOUNTS_FILE + '.tmp';
     fs.writeFileSync(tempFile, JSON.stringify(accounts, null, 2));
     fs.renameSync(tempFile, ACCOUNTS_FILE);
+    return true;
   } catch (err) {
     console.error('Failed to save accounts:', err.message);
+    return false;
   }
 }
 
@@ -258,6 +264,19 @@ function savePlayerData(player) {
   acct.data = serializePlayerSave(player);
   acct.updatedAt = Date.now();
 }
+
+function saveOnlineAccounts() {
+  let changed = false;
+  for (const player of players.values()) {
+    if (!player.accountName) continue;
+    savePlayerData(player);
+    changed = true;
+  }
+  if (changed) flushAccounts();
+}
+
+const accountSaveTimer = setInterval(saveOnlineAccounts, 15000);
+if (typeof accountSaveTimer.unref === 'function') accountSaveTimer.unref();
 
 function applySaveData(player, save) {
   if (!save || typeof save !== 'object') return;
@@ -1191,7 +1210,7 @@ function killPlayer(player, source) {
   player.hp = 0;
   player.shield = 0;
   player.spongeStored = 0;
-  player.respawnAt = worldTime + B.PLAYER.RESPAWN_TIME;
+  player.respawnAt = performance.now() / 1000 + B.PLAYER.RESPAWN_TIME;
   player.deaths++;
   player.vx = 0; player.vy = 0;
   for (const [id, summon] of summons) if (summon.ownerId === player.id) summons.delete(id);
@@ -2051,7 +2070,7 @@ function updatePlayerPetals(player, dt) {
 
 function updatePlayer(player, dt) {
   if (!player.alive) {
-    if (worldTime >= player.respawnAt) respawnPlayer(player);
+    if (performance.now() / 1000 >= player.respawnAt) respawnPlayer(player);
     return;
   }
   const input = player.input;
@@ -3496,7 +3515,7 @@ function serializeSelf(player) {
     xpNext: player.xpNext,
     totalXp: player.totalXp,
     alive: player.alive,
-    respawnIn: player.alive ? 0 : Math.max(0, player.respawnAt - worldTime),
+    respawnIn: player.alive ? 0 : Math.max(0, player.respawnAt - performance.now() / 1000),
     attack: player.attack,
     defense: player.defense,
     biome: B.getBiomeAt(player.x, player.y),
@@ -3930,14 +3949,31 @@ function sanitizeColor(value) {
   return /^#[0-9a-fA-F]{6}$/.test(text) ? text.toLowerCase() : '#f4a6c1';
 }
 
-function startPlayerSession(socket, name, color, saveData, accountName) {
+function startPlayerSession(socket, name, color, saveData, accountName, onAuthenticated) {
   if (socket.data.joined) return null;
   const player = createPlayer(socket, name, color, saveData);
   player.accountName = accountName || null;
   if (accountName) {
     const acct = accounts.byName[accountName];
-    if (acct) acct.onlineSocketId = socket.id;
+    if (!acct) {
+      players.delete(player.id);
+      authFail(socket, 'Unable to load your account. Please try again.');
+      return null;
+    }
+    const previousData = acct.data;
+    const previousUpdatedAt = acct.updatedAt;
+    acct.onlineSocketId = socket.id;
+    savePlayerData(player);
+    if (!flushAccounts()) {
+      acct.onlineSocketId = null;
+      acct.data = previousData;
+      acct.updatedAt = previousUpdatedAt;
+      players.delete(player.id);
+      authFail(socket, 'Unable to save your account right now. Please try again.');
+      return null;
+    }
   }
+  if (onAuthenticated) onAuthenticated();
   socket.data.playerId = player.id;
   socket.data.joined = true;
   socket.emit('welcome', {
@@ -3994,9 +4030,10 @@ io.on('connection', socket => {
       updatedAt: Date.now()
     };
     accounts.byName[key] = acct;
-    flushAccounts();
-    socket.emit('authOk', { name: acct.name, token: acct.token });
-    startPlayerSession(socket, name, sanitizeColor(payload && payload.color), null, key);
+    const player = startPlayerSession(socket, name, sanitizeColor(payload && payload.color), null, key, () => {
+      socket.emit('authOk', { name: acct.name, token: acct.token });
+    });
+    if (!player) delete accounts.byName[key];
   });
 
   socket.on('login', payload => {
@@ -4013,10 +4050,12 @@ io.on('connection', socket => {
     if (acct.onlineSocketId && io.sockets.sockets.get(acct.onlineSocketId)) {
       return authFail(socket, 'That account is already logged in elsewhere.');
     }
+    const previousToken = acct.token;
     acct.token = makeToken();
-    flushAccounts();
-    socket.emit('authOk', { name: acct.name, token: acct.token });
-    startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color || (payload && payload.color)), acct.data, accountKey(acct.name));
+    const player = startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color || (payload && payload.color)), acct.data, accountKey(acct.name), () => {
+      socket.emit('authOk', { name: acct.name, token: acct.token });
+    });
+    if (!player) acct.token = previousToken;
   });
 
   socket.on('tokenLogin', payload => {
@@ -4030,8 +4069,9 @@ io.on('connection', socket => {
     if (acct.onlineSocketId && io.sockets.sockets.get(acct.onlineSocketId)) {
       return authFail(socket, 'That account is already logged in elsewhere.');
     }
-    socket.emit('authOk', { name: acct.name, token: acct.token });
-    startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color), acct.data, accountKey(acct.name));
+    startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color), acct.data, accountKey(acct.name), () => {
+      socket.emit('authOk', { name: acct.name, token: acct.token });
+    });
   });
 
   socket.on('input', data => {
@@ -4162,6 +4202,19 @@ io.on('connection', socket => {
 const CHAT_RATE_SECONDS = B.CHAT.RATE_MS / 1000;
 
 createBots();
+
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  saveOnlineAccounts();
+  io.close(() => process.exit(0));
+  const shutdownTimeout = setTimeout(() => process.exit(1), 5000);
+  if (typeof shutdownTimeout.unref === 'function') shutdownTimeout.unref();
+}
+
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 httpServer.listen(PORT, () => {
   console.log(`bloom.io server listening on http://localhost:${PORT}`);

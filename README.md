@@ -17,6 +17,7 @@ Open `http://localhost:3000`.
 - The launcher opens the live game server at <https://bloom-io.onrender.com/>.
 - The free Render service may take a little time to wake after being idle.
 - `.github/workflows/pages.yml` publishes the launcher to GitHub Pages when changes are pushed to `main`.
+- Accounts save to `data/accounts.json` (or `BLOOM_DATA_FILE`) during signup/login, every 15 seconds, and on disconnect. Render's free service uses an ephemeral filesystem, so saves may be lost when that service restarts or redeploys; durable online saves need persistent storage.
 
 ## Controls
 
@@ -44,4 +45,4 @@ Open `http://localhost:3000`.
 - `shared/constants.js` - shared rarities, 10 biomes with difficulty/rarity ranges, portal network, all 250 petals, all 150 mobs, stat scaling and deterministic world generation.
 - `server.js` - authoritative 30 Hz simulation, spatial-grid viewport snapshots, collisions, mob AI, bot AI, loot/contribution tracking, squads, chat, crafting and equip validation.
 - `public/index.html` / `public/style.css` - title/login, HUD, inventory/crafting/squad panels.
-- `public/game.js` - interpolation, pixel-sprite canvas rendering, particles, damage numbers, synthesized audio and controls.
+- `public/game.js` - interpolation, cached ground-tile and pixel-sprite rendering, particles, damage numbers, synthesized audio and controls.
