@@ -43,6 +43,6 @@ Open `http://localhost:3000`.
 ## Architecture
 
 - `shared/constants.js` - shared rarities, 12 biomes with difficulty/rarity ranges, portal network, all 351 petals, all 182 mobs, stat scaling and deterministic world generation.
-- `server.js` - authoritative 30 Hz simulation, spatial-grid viewport snapshots, collisions, mob AI, bot AI, loot/contribution tracking, squads, chat, crafting and equip validation.
+- `server.js` - authoritative 30 Hz simulation with staggered 15 Hz bot updates, spatial-grid viewport snapshots, collisions, mob AI, loot/contribution tracking, squads, chat, crafting and equip validation.
 - `public/index.html` / `public/style.css` - title/login, HUD, inventory/crafting/squad panels.
-- `public/game.js` - interpolation, cached ground-tile and high-resolution vector-sprite rendering, particles, damage numbers, synthesized audio and controls.
+- `public/game.js` - interpolation, cached ground-chunk and high-resolution vector-sprite rendering, particles, damage numbers, synthesized audio and controls.

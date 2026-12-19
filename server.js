@@ -2603,7 +2603,7 @@ function rebuildDynamicGrid() {
 
 function handlePetalMobCollisions() {
   for (const player of players.values()) {
-    if (!player.alive) continue;
+    if (!player.alive || (player.isBot && !shouldStepBotThisTick(player))) continue;
     for (const entry of player.petalWorld) {
       const petal = entry.petal;
       if (!petal || petal.hp <= 0) continue;
@@ -3135,6 +3135,7 @@ function createBots() {
         id: nextId('b'),
         socketId: null,
         isBot: true,
+        simulationPhase: serial & 1,
         name: BOT_NAMES[(serial - 1) % BOT_NAMES.length] + '-' + serial,
         color: pick(['#f4a6c1', '#ffe65d', '#7eef6d', '#6fdcff', '#c98cff', '#ff8a63']),
         x: clamp(biome.center.x + Math.cos(angle) * dist, 160, B.WORLD.SIZE - 160),
@@ -3177,8 +3178,7 @@ function createBots() {
       bot.powerScore = botPowerScore(bot);
       botsInBiome.push(bot);
     }
-    // Three bots form a ready-made zone squad; the fourth is a friendly loner who
-    // will happily join a human squad so nobody is ever alone in a hard zone.
+    // Three bots form a ready-made zone squad; the others remain available to invite.
     botsInBiome.slice(0, 3).forEach((bot, index) => {
       bot.squadId = squad.id;
       squad.members.add(bot.id);
@@ -3276,6 +3276,10 @@ function updateBot(bot, dt) {
   if (goalMob) bot.input.aimAngle = Math.atan2(goalMob.y - bot.y, goalMob.x - bot.x);
   else bot.input.aimAngle = Math.atan2(dy, dx);
   bot.powerScore = botPowerScore(bot);
+}
+
+function shouldStepBotThisTick(bot) {
+  return ((tickNumber + bot.simulationPhase) & 1) === 0;
 }
 
 function botsSeekHumanSquads() {
@@ -3424,11 +3428,16 @@ function tick() {
   worldTime += DT;
   tickNumber++;
   alivePlayersCache = [...players.values()];
-  for (const player of players.values()) if (player.isBot) updateBot(player, DT);
+  for (const player of players.values()) {
+    if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, DT * 2);
+  }
   botSquadAccumulator += DT;
   if (botSquadAccumulator >= 3) { botSquadAccumulator = 0; botsSeekHumanSquads(); }
   let phaseStart = performance.now();
-  for (const player of players.values()) updatePlayer(player, DT);
+  for (const player of players.values()) {
+    if (player.isBot && !shouldStepBotThisTick(player)) continue;
+    updatePlayer(player, player.isBot ? DT * 2 : DT);
+  }
   updateSummons(DT);
   perfTotals.players += performance.now() - phaseStart;
   phaseStart = performance.now();

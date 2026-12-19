@@ -16,10 +16,12 @@
     ? io('http://localhost:3000')
     : io();
   const TAU = Math.PI * 2;
-  const DPR = Math.max(1, Math.min(1.5, window.devicePixelRatio || 1));
+  const DPR = 1;
   const worldStatics = B.generateWorldStatics(B.STATIC_WORLD_SEED);
-  const groundTileCache = new Map();
-  const GROUND_TILE_CACHE_LIMIT = 1536;
+  const groundChunkCache = new Map();
+  const GROUND_CHUNK_TILES = 4;
+  const GROUND_CHUNK_SIZE = B.WORLD.TILE * GROUND_CHUNK_TILES;
+  const GROUND_CHUNK_CACHE_LIMIT = 128;
 
   const state = {
     connected: false,
@@ -1566,45 +1568,62 @@
   // Ground, biome textures, hazards and static world
   // -------------------------------------------------------------------------
   function drawGround(bounds) {
-    const tile = B.WORLD.TILE;
-    const startX = Math.floor(bounds.left / tile) - 1;
-    const endX = Math.floor(bounds.right / tile) + 1;
-    const startY = Math.floor(bounds.top / tile) - 1;
-    const endY = Math.floor(bounds.bottom / tile) + 1;
-    for (let ty = startY; ty <= endY; ty++) {
-      for (let tx = startX; tx <= endX; tx++) {
-        const x = tx * tile;
-        const y = ty * tile;
-        const key = tx + ',' + ty;
-        let cachedTile = groundTileCache.get(key);
-        if (!cachedTile) {
-          const biome = B.getBiomeAt(x + tile / 2, y + tile / 2);
-          const tileContextCanvas = document.createElement('canvas');
-          tileContextCanvas.width = Math.round(tile * DPR);
-          tileContextCanvas.height = Math.round(tile * DPR);
-          const tileContext = tileContextCanvas.getContext('2d');
-          if (!tileContext) throw new Error('Unable to create cached ground tile canvas.');
-          tileContext.setTransform(DPR, 0, 0, DPR, 0, 0);
-          tileContext.imageSmoothingEnabled = true;
-          const mainContext = ctx;
-          ctx = tileContext;
-          try {
-            const h = hash2(tx, ty, 19);
-            ctx.fillStyle = B.BIOMES[biome].color;
-            ctx.fillRect(0, 0, tile + 1, tile + 1);
-            drawBiomeTile(0, 0, tile, biome, tx, ty, h);
-          } finally {
-            ctx = mainContext;
+    const startX = Math.floor(bounds.left / GROUND_CHUNK_SIZE);
+    const endX = Math.floor(bounds.right / GROUND_CHUNK_SIZE);
+    const startY = Math.floor(bounds.top / GROUND_CHUNK_SIZE);
+    const endY = Math.floor(bounds.bottom / GROUND_CHUNK_SIZE);
+    for (let chunkY = startY; chunkY <= endY; chunkY++) {
+      for (let chunkX = startX; chunkX <= endX; chunkX++) {
+        const key = chunkX + ',' + chunkY;
+        let chunk = groundChunkCache.get(key);
+        if (chunk) {
+          groundChunkCache.delete(key);
+          groundChunkCache.set(key, chunk);
+        } else {
+          chunk = buildGroundChunk(chunkX, chunkY);
+          if (groundChunkCache.size >= GROUND_CHUNK_CACHE_LIMIT) {
+            groundChunkCache.delete(groundChunkCache.keys().next().value);
           }
-          if (groundTileCache.size >= GROUND_TILE_CACHE_LIMIT) {
-            groundTileCache.delete(groundTileCache.keys().next().value);
-          }
-          cachedTile = tileContextCanvas;
-          groundTileCache.set(key, cachedTile);
+          groundChunkCache.set(key, chunk);
         }
-        ctx.drawImage(cachedTile, x, y);
+        ctx.drawImage(chunk, chunkX * GROUND_CHUNK_SIZE - 0.5, chunkY * GROUND_CHUNK_SIZE - 0.5, GROUND_CHUNK_SIZE + 1, GROUND_CHUNK_SIZE + 1);
       }
     }
+  }
+
+  function buildGroundChunk(chunkX, chunkY) {
+    const chunkCanvas = document.createElement('canvas');
+    chunkCanvas.width = Math.round(GROUND_CHUNK_SIZE * DPR);
+    chunkCanvas.height = Math.round(GROUND_CHUNK_SIZE * DPR);
+    const chunkContext = chunkCanvas.getContext('2d');
+    if (!chunkContext) throw new Error('Unable to create cached ground chunk canvas.');
+    chunkContext.setTransform(DPR, 0, 0, DPR, 0, 0);
+    chunkContext.imageSmoothingEnabled = true;
+    const mainContext = ctx;
+    ctx = chunkContext;
+    try {
+      const tile = B.WORLD.TILE;
+      for (let row = 0; row < GROUND_CHUNK_TILES; row++) {
+        for (let column = 0; column < GROUND_CHUNK_TILES; column++) {
+          const tx = chunkX * GROUND_CHUNK_TILES + column;
+          const ty = chunkY * GROUND_CHUNK_TILES + row;
+          const x = column * tile;
+          const y = row * tile;
+          const biome = B.getBiomeAt(tx * tile + tile / 2, ty * tile + tile / 2);
+          ctx.fillStyle = B.BIOMES[biome].color;
+          ctx.fillRect(x, y, tile, tile);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x, y, tile, tile);
+          ctx.clip();
+          drawBiomeTile(x, y, tile, biome, tx, ty, hash2(tx, ty, 19));
+          ctx.restore();
+        }
+      }
+    } finally {
+      ctx = mainContext;
+    }
+    return chunkCanvas;
   }
 
   function drawBiomeTile(x, y, tile, biome, tx, ty, h) {
@@ -1727,7 +1746,7 @@
       ctx.beginPath(); ctx.ellipse(x + 30, y + 30, 15, 6, 0.4, 0, TAU); ctx.fill();
     } else {
       ctx.fillStyle = 'rgba(15, 19, 22, 0.32)';
-      const row = Math.floor(y / 24);
+      const row = Math.floor(ty * tile / 24);
       const offset = row % 2 ? 20 : 0;
       for (let by = 0; by < tile; by += 24) {
         ctx.fillRect(x, y + by, tile, 2);
@@ -3560,10 +3579,11 @@
     drawDecorations(bounds);
     drawHazards(bounds, time);
 
+    const effects = interpolators.effects.all(now);
     for (const pickup of interpolators.pickups.all(now)) {
       if (visible(pickup.x, pickup.y, 20, bounds)) drawPickupEntity(pickup, time);
     }
-    for (const effect of interpolators.effects.all(now)) {
+    for (const effect of effects) {
       if (UNDER_EFFECTS.has(effect.type) && visible(effect.x, effect.y, effect.radius, bounds)) drawEffectEntity(effect, time);
     }
 
@@ -3585,7 +3605,7 @@
     for (const projectile of interpolators.projectiles.all(now)) {
       if (visible(projectile.x, projectile.y, 30, bounds)) drawProjectileEntity(projectile, time);
     }
-    for (const effect of interpolators.effects.all(now)) {
+    for (const effect of effects) {
       if (!UNDER_EFFECTS.has(effect.type) && visible(effect.x, effect.y, effect.radius, bounds)) drawEffectEntity(effect, time);
     }
 
