@@ -35,6 +35,7 @@ app.get('/health', (_req, res) => {
   const n = Math.max(1, p.ticks);
   res.json({
     ok: true, players: players.size, tick: tickNumber, mobs: mobs.size,
+    accountStorage: dbPool ? 'postgres' : 'file',
     perfMsPerTick: {
       players: +(p.players / n).toFixed(2), mobAI: +(p.mobAI / n).toFixed(2),
       separate: +(p.separate / n).toFixed(2), spawners: +(p.spawners / n).toFixed(2),

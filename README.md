@@ -21,9 +21,9 @@ Open `http://localhost:3000`.
 
 ### Setting up persistent accounts on Render (one time, ~2 minutes)
 
-1. Create a free Postgres database, e.g. at [Neon](https://neon.tech) (free tier, no expiry) or [Supabase](https://supabase.com). Copy its connection string (`postgres://user:pass@host/db?sslmode=require`).
-2. In the Render dashboard: open the `bloom-io` web service → **Environment** → add `DATABASE_URL` with that connection string.
-3. Render redeploys on the next push (or click **Manual Deploy**). The server creates the `bloom_accounts` table itself on boot and keeps accounts in memory, writing changes back to the database within a second of any save.
+1. Create a Postgres database, e.g. at [Neon](https://neon.tech), [Supabase](https://supabase.com), or Render. Render's free Postgres expires after 30 days and is deleted unless upgraded to a paid plan.
+2. In the Render dashboard: open the `bloom-io` web service → **Environment** → add `DATABASE_URL` with the database connection string. For a Render database in the same region, use its internal database URL. Keep this value secret; don't commit it.
+3. Save the environment variable to redeploy. The server creates the `bloom_accounts` table on boot and writes account changes to Postgres. Confirm `/health` reports `"accountStorage":"postgres"` and check the service logs for `Loaded N accounts from database.`.
 
 Local development needs no database: just run `npm start` and accounts go to `data/accounts.json`. To test the database path locally, set `DATABASE_URL` to any local Postgres (e.g. `postgres://postgres@localhost:5432/bloom`) and run the server.
 
