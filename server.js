@@ -3713,7 +3713,6 @@ function emitSnapshots() {
       t: Math.round(worldTime * 1000),
       self: serializeSelf(player),
       squadmates,
-      portals: B.PORTALS,
       nearbySquads,
       nearbyBots,
       ...bucket,

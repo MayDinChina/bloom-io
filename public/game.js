@@ -26,6 +26,45 @@
   const MINIMAP_REFRESH_MS = 100;
   let lastMinimapRender = -Infinity;
 
+  // Spatial index over the static world. Frames used to scan every wall,
+  // circle, decoration and hazard in the whole 64000x64000 world just to
+  // cull them; now only the cells near the camera are touched. Static
+  // decorations/walls/circles are additionally baked into per-cell canvases
+  // (like the ground chunks) so a frame costs a few drawImages there instead
+  // of hundreds of path/gradient ops.
+  const STATIC_CELL = 512;
+  const STATIC_CHUNK_LIMIT = 72;
+  const staticIndex = new Map();
+  const staticUnderCache = new Map();
+  const staticOverCache = new Map();
+  let hazardStampFrame = 0;
+
+  function indexStaticItem(bucket, item, minX, minY, maxX, maxY) {
+    const x0 = Math.floor(minX / STATIC_CELL), x1 = Math.floor(maxX / STATIC_CELL);
+    const y0 = Math.floor(minY / STATIC_CELL), y1 = Math.floor(maxY / STATIC_CELL);
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const key = cx + ',' + cy;
+        let cell = staticIndex.get(key);
+        if (!cell) { cell = { decor: [], walls: [], circles: [], hazards: [] }; staticIndex.set(key, cell); }
+        cell[bucket].push(item);
+      }
+    }
+  }
+
+  for (const decor of worldStatics.decorations) {
+    indexStaticItem('decor', decor, decor.x - 40, decor.y - 40, decor.x + 40, decor.y + 40);
+  }
+  for (const wall of worldStatics.walls) {
+    indexStaticItem('walls', wall, wall.x, wall.y, wall.x + wall.w, wall.y + wall.h);
+  }
+  for (const circle of worldStatics.circles) {
+    indexStaticItem('circles', circle, circle.x - circle.r - 2, circle.y - circle.r - 2, circle.x + circle.r + 2, circle.y + circle.r + 2);
+  }
+  for (const hazard of worldStatics.hazards) {
+    indexStaticItem('hazards', hazard, hazard.x - hazard.r - 4, hazard.y - hazard.r - 4, hazard.x + hazard.r + 4, hazard.y + hazard.r + 4);
+  }
+
   const state = {
     connected: false,
     disconnected: false,
@@ -202,40 +241,46 @@
   // -------------------------------------------------------------------------
   // Entity interpolation
   // -------------------------------------------------------------------------
+  // Interpolation writes into a persistent per-entity render object instead of
+  // allocating a fresh deep copy every frame. At 60fps with ~150 entities the
+  // old allocating version churned thousands of objects/sec and GC hitches
+  // were a major source of frame drops.
   class EntityInterpolator {
-    constructor(ttl) { this.ttl = ttl; this.entities = new Map(); }
+    constructor(ttl) { this.ttl = ttl; this.entities = new Map(); this.renderList = []; }
     ingest(list, now) {
-      const seen = new Set();
       for (const data of list || []) {
-        seen.add(data.id);
         let entry = this.entities.get(data.id);
         if (!entry) {
-          entry = { samples: [], lastSeen: now };
+          entry = { samples: [], lastSeen: now, render: {} };
           this.entities.set(data.id, entry);
         }
         entry.samples.push({ time: now, data });
-        if (entry.samples.length > 10) entry.samples.shift();
+        if (entry.samples.length > 4) entry.samples.shift();
         entry.lastSeen = now;
       }
       for (const [id, entry] of this.entities) if (now - entry.lastSeen > this.ttl) this.entities.delete(id);
     }
     sample(entry, now) {
-      if (!entry.samples.length) return null;
+      const samples = entry.samples;
+      if (!samples.length) return null;
       const target = now - B.VIEW.INTERPOLATION_DELAY;
-      if (target <= entry.samples[0].time) return entry.samples[0].data;
-      if (target >= entry.samples[entry.samples.length - 1].time) return entry.samples[entry.samples.length - 1].data;
-      for (let i = 0; i < entry.samples.length - 1; i++) {
-        const a = entry.samples[i];
-        const b = entry.samples[i + 1];
-        if (target >= a.time && target <= b.time) {
-          const t = (target - a.time) / Math.max(0.0001, b.time - a.time);
-          return interpolateEntity(a.data, b.data, t);
-        }
+      const lastIndex = samples.length - 1;
+      let aData, bData, t;
+      if (target <= samples[0].time || lastIndex === 0) {
+        aData = bData = samples[0].data; t = 0;
+      } else if (target >= samples[lastIndex].time) {
+        aData = bData = samples[lastIndex].data; t = 0;
+      } else {
+        let i = 0;
+        while (i < lastIndex && samples[i + 1].time < target) i++;
+        aData = samples[i].data; bData = samples[i + 1].data;
+        t = (target - samples[i].time) / Math.max(0.0001, samples[i + 1].time - samples[i].time);
       }
-      return entry.samples[entry.samples.length - 1].data;
+      return writeInterpolated(entry.render, aData, bData, t);
     }
     all(now) {
-      const result = [];
+      const result = this.renderList;
+      result.length = 0;
       for (const entry of this.entities.values()) {
         const data = this.sample(entry, now);
         if (data) result.push(data);
@@ -250,34 +295,52 @@
   }
 
   const ANGLE_KEYS = new Set(['angle', 'aimAngle', 'facing']);
-  function interpolateValue(key, a, b, t) {
-    if (typeof a === 'number' && typeof b === 'number') return ANGLE_KEYS.has(key) ? lerpAngle(a, b, t) : lerp(a, b, t);
-    if (Array.isArray(a) && Array.isArray(b)) {
-      const out = [];
-      const length = Math.max(a.length, b.length);
-      for (let i = 0; i < length; i++) {
-        const bv = b[i] === undefined ? a[i] : b[i];
-        let av = a[i] === undefined ? b[i] : a[i];
-        if (bv && bv.uid) av = a.find(item => item && item.uid === bv.uid) || bv;
-        out.push(interpolateEntity(av, bv, t));
-      }
-      return out;
-    }
-    if (a && b && typeof a === 'object' && typeof b === 'object') return interpolateEntity(a, b, t);
-    return b;
-  }
-  function interpolateEntity(a, b, t) {
-    if (!a) return b;
-    if (!b) return a;
-    if (typeof a !== 'object' || typeof b !== 'object') return t < 0.5 ? a : b;
-    if (Array.isArray(a) || Array.isArray(b)) return interpolateValue('', a, b, t);
-    const out = {};
-    const keys = new Set(Object.keys(a).concat(Object.keys(b)));
-    for (const key of keys) {
-      const av = a[key];
+  function isPlainObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+
+  // Copy b into out (out is owned by the interpolator, never snapshot data),
+  // lerping numbers between a and b. Nested arrays/objects reuse out's
+  // existing children so steady-state frames allocate nothing.
+  function writeInterpolated(out, a, b, t) {
+    for (const key in b) {
       const bv = b[key];
-      if (typeof av === 'number' || typeof bv === 'number' || Array.isArray(av) || Array.isArray(bv)) out[key] = interpolateValue(key, av, bv, t);
-      else out[key] = bv === undefined ? av : bv;
+      const av = a ? a[key] : undefined;
+      if (typeof bv === 'number') {
+        const an = typeof av === 'number' ? av : bv;
+        out[key] = ANGLE_KEYS.has(key) ? lerpAngle(an, bv, t) : an + (bv - an) * t;
+      } else if (Array.isArray(bv)) {
+        out[key] = writeInterpolatedArray(out[key], Array.isArray(av) ? av : null, bv, t);
+      } else if (isPlainObject(bv)) {
+        const oo = isPlainObject(out[key]) ? out[key] : (out[key] = {});
+        writeInterpolated(oo, isPlainObject(av) ? av : null, bv, t);
+      } else {
+        out[key] = bv;
+      }
+    }
+    return out;
+  }
+
+  function writeInterpolatedArray(outArr, aArr, bArr, t) {
+    const out = Array.isArray(outArr) ? outArr : [];
+    out.length = bArr.length;
+    for (let i = 0; i < bArr.length; i++) {
+      const bv = bArr[i];
+      let av = aArr ? aArr[i] : undefined;
+      if (bv && typeof bv === 'object' && bv.uid !== undefined && aArr) {
+        for (let j = 0; j < aArr.length; j++) {
+          if (aArr[j] && aArr[j].uid === bv.uid) { av = aArr[j]; break; }
+        }
+      }
+      if (typeof bv === 'number') {
+        const an = typeof av === 'number' ? av : bv;
+        out[i] = an + (bv - an) * t;
+      } else if (Array.isArray(bv)) {
+        out[i] = writeInterpolatedArray(out[i], Array.isArray(av) ? av : null, bv, t);
+      } else if (isPlainObject(bv)) {
+        const oo = isPlainObject(out[i]) ? out[i] : (out[i] = {});
+        writeInterpolated(oo, isPlainObject(av) ? av : null, bv, t);
+      } else {
+        out[i] = bv;
+      }
     }
     return out;
   }
@@ -521,7 +584,7 @@
 
   function spawnText(x, y, text, color) {
     state.texts.push({ x, y, text, color, life: 0.9, maxLife: 0.9, vy: -36, vx: (Math.random() - 0.5) * 12 });
-    if (state.texts.length > 90) state.texts.splice(0, state.texts.length - 90);
+    if (state.texts.length > 56) state.texts.splice(0, state.texts.length - 56);
   }
 
   function spawnParticles(x, y, color, count, speed, life, size) {
@@ -534,7 +597,7 @@
         size: size * (0.5 + Math.random()), color, gravity: 25
       });
     }
-    if (state.particles.length > 500) state.particles.splice(0, state.particles.length - 500);
+    if (state.particles.length > 320) state.particles.splice(0, state.particles.length - 320);
   }
 
   // -------------------------------------------------------------------------
@@ -567,6 +630,15 @@
           if (row === 'active' && i < state.inventory.unlocked) socket.emit('swapSlot', i);
         });
         container.appendChild(button);
+        button._iconCanvas = button.querySelector('canvas');
+        button._iconCtx = button._iconCanvas.getContext('2d');
+        button._durability = button.querySelector('.slot-durability');
+        button._durFill = button._durability.querySelector('i');
+        button._cooldown = button.querySelector('.slot-cooldown');
+        button._lock = button.querySelector('.slot-lock');
+        button._iconKey = '';
+        button._lastRatio = -1;
+        button._lastCooldown = '';
         slotRefs[row].push(button);
       }
     }
@@ -598,50 +670,61 @@
     return icon;
   }
 
+  let activeSlotCountEl = null;
   function renderHotbar() {
     for (const row of ['active', 'reserve']) {
       for (let i = 0; i < 10; i++) {
         const button = slotRefs[row][i];
         const petal = state.inventory[row][i];
         const locked = row === 'active' && i >= state.inventory.unlocked;
-        button.dataset.petalId = petal ? petal.petalId : '';
-        button.dataset.rarity = petal ? String(petal.rarity) : '';
-        button.title = petal ? B.getRarity(petal.rarity).name + ' ' + B.PETAL_BY_ID[petal.petalId].name : locked ? 'Locked slot' : 'Empty slot';
+        const iconKey = petal ? petal.petalId + '|' + petal.rarity : '';
+        if (iconKey !== button._iconKey) {
+          button._iconKey = iconKey;
+          button.dataset.petalId = petal ? petal.petalId : '';
+          button.dataset.rarity = petal ? String(petal.rarity) : '';
+          button.title = petal ? B.getRarity(petal.rarity).name + ' ' + B.PETAL_BY_ID[petal.petalId].name : locked ? 'Locked slot' : 'Empty slot';
+          const iconCtx = button._iconCtx;
+          iconCtx.clearRect(0, 0, button._iconCanvas.width, button._iconCanvas.height);
+          if (petal) {
+            iconCtx.imageSmoothingEnabled = true;
+            iconCtx.drawImage(petalSprite(petal.petalId, petal.rarity, 1), 4, 4, 80, 80);
+          }
+          button._lastRatio = -1;
+        }
         button.classList.toggle('locked', locked);
         button.classList.toggle('empty', !petal && !locked);
         button.classList.toggle('selected', row === 'active' && i === state.inventory.selected && !!petal);
-        button.querySelector('.slot-lock').style.display = locked ? 'grid' : 'none';
-        const iconCanvas = button.querySelector('canvas');
-        const iconCtx = iconCanvas.getContext('2d');
-        iconCtx.clearRect(0, 0, iconCanvas.width, iconCanvas.height);
-        const durability = button.querySelector('.slot-durability');
-        const cooldown = button.querySelector('.slot-cooldown');
+        button._lock.style.display = locked ? 'grid' : 'none';
         if (!petal) {
-          durability.style.display = 'none';
-          cooldown.style.display = 'none';
+          button._durability.style.display = 'none';
+          button._cooldown.style.display = 'none';
           button.style.setProperty('--rarity', '#7eef6d');
           continue;
         }
         button.style.setProperty('--rarity', rarityColor(petal.rarity));
-        iconCtx.imageSmoothingEnabled = true;
-        iconCtx.drawImage(petalSprite(petal.petalId, petal.rarity, 1), 4, 4, 80, 80);
         const view = findPetalView(petal.uid);
         const hp = view ? view.hp : petal.hp;
         const maxHp = view ? view.maxHp : petal.maxHp;
-        durability.style.display = 'block';
-        const fill = durability.querySelector('i');
+        button._durability.style.display = 'block';
         const ratio = maxHp > 0 ? clamp(hp / maxHp, 0, 1) : 0;
-        fill.style.width = (ratio * 100) + '%';
-        fill.style.background = ratio > 0.55 ? '#7eef6d' : ratio > 0.25 ? '#ffe65d' : '#ff5c5c';
+        const ratioKey = Math.round(ratio * 100);
+        if (ratioKey !== button._lastRatio) {
+          button._lastRatio = ratioKey;
+          button._durFill.style.width = ratioKey + '%';
+          button._durFill.style.background = ratio > 0.55 ? '#7eef6d' : ratio > 0.25 ? '#ffe65d' : '#ff5c5c';
+        }
         if (view && view.broken && view.reloadRemaining > 0) {
-          cooldown.style.display = 'grid';
-          cooldown.textContent = Math.ceil(view.reloadRemaining) + 's';
+          const cd = Math.ceil(view.reloadRemaining) + 's';
+          button._cooldown.style.display = 'grid';
+          if (cd !== button._lastCooldown) { button._lastCooldown = cd; button._cooldown.textContent = cd; }
         } else {
-          cooldown.style.display = 'none';
+          button._cooldown.style.display = 'none';
+          button._lastCooldown = '';
         }
       }
     }
-    $('active-slot-count').textContent = state.inventory.active.filter(Boolean).length + ' / 10';
+    if (!activeSlotCountEl) activeSlotCountEl = $('active-slot-count');
+    if (activeSlotCountEl) activeSlotCountEl.textContent = state.inventory.active.filter(Boolean).length + ' / 10';
   }
 
   function refreshTooltip() {
@@ -701,9 +784,9 @@
     const hpRatio = self.maxHp > 0 ? clamp(self.hp / self.maxHp, 0, 1) : 0;
     const shieldRatio = self.maxHp > 0 ? clamp(self.shield / self.maxHp, 0, 1) : 0;
     const xpRatio = self.xpNext > 0 ? clamp(self.xp / self.xpNext, 0, 1) : 0;
-    $('health-fill').style.width = (hpRatio * 100) + '%';
-    $('shield-fill').style.width = (shieldRatio * 100) + '%';
-    $('xp-fill').style.width = (xpRatio * 100) + '%';
+    $('health-fill').style.transform = 'scaleX(' + hpRatio + ')';
+    $('shield-fill').style.transform = 'scaleX(' + shieldRatio + ')';
+    $('xp-fill').style.transform = 'scaleX(' + xpRatio + ')';
     $('health-label').textContent = Math.ceil(self.hp) + ' / ' + Math.ceil(self.maxHp) + (self.shield > 0 ? ' (+' + Math.ceil(self.shield) + ')' : '');
     $('xp-label').textContent = 'XP ' + Math.floor(self.xp) + ' / ' + self.xpNext;
     $('hud-level').textContent = 'LV ' + self.level;
@@ -744,7 +827,7 @@
     $('boss-rarity').style.color = best.rarity >= 5 ? '#142018' : '#fff';
     $('boss-name').textContent = def ? def.name : best.defId;
     $('boss-hp-text').textContent = Math.ceil(best.hp) + ' / ' + Math.ceil(best.maxHp);
-    $('boss-fill').style.width = (best.maxHp > 0 ? clamp(best.hp / best.maxHp, 0, 1) * 100 : 0) + '%';
+    $('boss-fill').style.transform = 'scaleX(' + (best.maxHp > 0 ? clamp(best.hp / best.maxHp, 0, 1) : 0) + ')';
     $('boss-fill').style.background = 'linear-gradient(180deg, ' + rarity.color + ', #a51c4d)';
   }
 
@@ -1763,38 +1846,105 @@
     ctx.restore();
   }
 
-  function drawDecorations(bounds) {
-    for (const decor of worldStatics.decorations) {
-      if (!visible(decor.x, decor.y, 12, bounds)) continue;
-      const biome = decor.biome;
-      ctx.save();
-      ctx.translate(decor.x, decor.y);
-      ctx.scale(decor.scale, decor.scale);
-      if (biome === 'garden') {
-        ctx.fillStyle = ['#f4a6c1', '#ffe65d', '#f3f0d0'][decor.variant % 3];
-        for (let i = 0; i < 4; i++) { const a = i / 4 * TAU; ctx.beginPath(); ctx.arc(Math.cos(a) * 3, Math.sin(a) * 3, 2.2, 0, TAU); ctx.fill(); }
-        ctx.fillStyle = '#f4cf58'; ctx.beginPath(); ctx.arc(0, 0, 1.8, 0, TAU); ctx.fill();
-      } else if (biome === 'desert') {
-        ctx.fillStyle = decor.variant % 2 ? 'rgba(111,82,42,0.5)' : 'rgba(245,224,160,0.5)';
-        ctx.beginPath(); ctx.ellipse(0, 0, 7, 3, decor.phase, 0, TAU); ctx.fill();
-      } else if (biome === 'jungle') {
-        ctx.fillStyle = decor.variant % 2 ? 'rgba(100,170,88,0.45)' : 'rgba(47,113,58,0.5)';
-        ctx.beginPath(); ctx.ellipse(0, 0, 9, 3.5, decor.phase, 0, TAU); ctx.fill();
-      } else if (biome === 'ocean') {
-        ctx.strokeStyle = 'rgba(190,245,250,0.35)';
-        ctx.beginPath(); ctx.arc(0, 0, 4 + decor.variant, 0, TAU); ctx.stroke();
+  function drawDecoration(decor) {
+    const biome = decor.biome;
+    ctx.save();
+    ctx.translate(decor.x, decor.y);
+    ctx.scale(decor.scale, decor.scale);
+    if (biome === 'garden') {
+      ctx.fillStyle = ['#f4a6c1', '#ffe65d', '#f3f0d0'][decor.variant % 3];
+      for (let i = 0; i < 4; i++) { const a = i / 4 * TAU; ctx.beginPath(); ctx.arc(Math.cos(a) * 3, Math.sin(a) * 3, 2.2, 0, TAU); ctx.fill(); }
+      ctx.fillStyle = '#f4cf58'; ctx.beginPath(); ctx.arc(0, 0, 1.8, 0, TAU); ctx.fill();
+    } else if (biome === 'desert') {
+      ctx.fillStyle = decor.variant % 2 ? 'rgba(111,82,42,0.5)' : 'rgba(245,224,160,0.5)';
+      ctx.beginPath(); ctx.ellipse(0, 0, 7, 3, decor.phase, 0, TAU); ctx.fill();
+    } else if (biome === 'jungle') {
+      ctx.fillStyle = decor.variant % 2 ? 'rgba(100,170,88,0.45)' : 'rgba(47,113,58,0.5)';
+      ctx.beginPath(); ctx.ellipse(0, 0, 9, 3.5, decor.phase, 0, TAU); ctx.fill();
+    } else if (biome === 'ocean') {
+      ctx.strokeStyle = 'rgba(190,245,250,0.35)';
+      ctx.beginPath(); ctx.arc(0, 0, 4 + decor.variant, 0, TAU); ctx.stroke();
+    } else {
+      ctx.fillStyle = 'rgba(172,181,184,0.28)';
+      ctx.beginPath(); ctx.ellipse(0, 0, 5, 2, decor.phase, 0, TAU); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Baked static layers: 'under' = decorations (drawn right after the ground,
+  // as before), 'over' = walls + circles (drawn at the old static-world
+  // stage). Each chunk is rendered once into a canvas and then blitted.
+  function buildStaticChunk(layer, cx, cy) {
+    const cell = staticIndex.get(cx + ',' + cy);
+    if (!cell) return null;
+    const isUnder = layer === 'under';
+    if (isUnder ? !cell.decor.length : (!cell.walls.length && !cell.circles.length)) return null;
+    const chunkCanvas = document.createElement('canvas');
+    chunkCanvas.width = STATIC_CELL;
+    chunkCanvas.height = STATIC_CELL;
+    const chunkContext = chunkCanvas.getContext('2d');
+    if (!chunkContext) return null;
+    const mainContext = ctx;
+    ctx = chunkContext;
+    try {
+      ctx.translate(-cx * STATIC_CELL, -cy * STATIC_CELL);
+      if (isUnder) {
+        for (const decor of cell.decor) drawDecoration(decor);
       } else {
-        ctx.fillStyle = 'rgba(172,181,184,0.28)';
-        ctx.beginPath(); ctx.ellipse(0, 0, 5, 2, decor.phase, 0, TAU); ctx.fill();
+        for (const wall of cell.walls) drawWallShadowed(wall);
+        for (const circle of cell.circles) drawStaticCircleShadowed(circle);
       }
-      ctx.restore();
+    } finally {
+      ctx = mainContext;
+    }
+    return chunkCanvas;
+  }
+
+  function staticChunk(layer, cx, cy) {
+    const cache = layer === 'under' ? staticUnderCache : staticOverCache;
+    const key = cx + ',' + cy;
+    let chunk = cache.get(key);
+    if (chunk !== undefined) {
+      cache.delete(key);
+      cache.set(key, chunk);
+      return chunk;
+    }
+    chunk = buildStaticChunk(layer, cx, cy);
+    if (chunk) {
+      if (cache.size >= STATIC_CHUNK_LIMIT) cache.delete(cache.keys().next().value);
+      cache.set(key, chunk);
+    }
+    return chunk;
+  }
+
+  function drawStaticLayer(layer, bounds) {
+    const x0 = Math.floor(bounds.left / STATIC_CELL), x1 = Math.floor(bounds.right / STATIC_CELL);
+    const y0 = Math.floor(bounds.top / STATIC_CELL), y1 = Math.floor(bounds.bottom / STATIC_CELL);
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const chunk = staticChunk(layer, cx, cy);
+        if (chunk) ctx.drawImage(chunk, cx * STATIC_CELL, cy * STATIC_CELL);
+      }
     }
   }
 
+  function drawDecorations(bounds) {
+    drawStaticLayer('under', bounds);
+  }
+
   function drawHazards(bounds, time) {
-    for (const hazard of worldStatics.hazards) {
-      if (!visible(hazard.x, hazard.y, hazard.r, bounds)) continue;
-      ctx.save();
+    hazardStampFrame++;
+    const hx0 = Math.floor(bounds.left / STATIC_CELL), hx1 = Math.floor(bounds.right / STATIC_CELL);
+    const hy0 = Math.floor(bounds.top / STATIC_CELL), hy1 = Math.floor(bounds.bottom / STATIC_CELL);
+    for (let hcy = hy0; hcy <= hy1; hcy++) {
+      for (let hcx = hx0; hcx <= hx1; hcx++) {
+        const hcell = staticIndex.get(hcx + ',' + hcy);
+        if (!hcell) continue;
+        for (const hazard of hcell.hazards) {
+          if (hazard._drawStamp === hazardStampFrame) continue;
+          hazard._drawStamp = hazardStampFrame;
+          if (!visible(hazard.x, hazard.y, hazard.r, bounds)) continue;
+          ctx.save();
       ctx.translate(hazard.x, hazard.y);
       if (hazard.type === 'mud') {
         ctx.fillStyle = 'rgba(70, 48, 28, 0.55)';
@@ -1892,7 +2042,9 @@
           ctx.fillRect(Math.cos(a) * rr - 1, Math.sin(a) * rr + 2, 2, 8);
         }
       }
-      ctx.restore();
+          ctx.restore();
+        }
+      }
     }
   }
 
@@ -1939,7 +2091,13 @@
       ctx.font = '900 11px "Trebuchet MS", sans-serif';
       ctx.textAlign = 'center';
       const label = portal.label || portal.destBiome;
-      const width = ctx.measureText(label).width + 16;
+      let labelW = portalLabelWidths.get(label);
+      if (labelW === undefined) {
+        labelW = ctx.measureText(label).width;
+        if (portalLabelWidths.size > 64) portalLabelWidths.clear();
+        portalLabelWidths.set(label, labelW);
+      }
+      const width = labelW + 16;
       ctx.fillStyle = 'rgba(10,16,12,0.78)';
       roundedRect(ctx, portal.x - width / 2, portal.y - portal.r - 24, width, 17, 8); ctx.fill();
       ctx.fillStyle = color;
@@ -1949,25 +2107,26 @@
   }
 
   function drawStaticWorld(bounds) {
-    for (const wall of worldStatics.walls) {
-      if (!visible(wall.x + wall.w / 2, wall.y + wall.h / 2, Math.max(wall.w, wall.h) / 2, bounds)) continue;
-      ctx.save();
-      ctx.fillStyle = 'rgba(5, 12, 7, 0.28)';
-      roundedRect(ctx, wall.x + 4, wall.y + 5, wall.w, wall.h, 9);
-      ctx.fill();
-      drawWall(wall);
-      ctx.restore();
+    drawStaticLayer('over', bounds);
+  }
+
+  function drawWallShadowed(wall) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(5, 12, 7, 0.28)';
+    roundedRect(ctx, wall.x + 4, wall.y + 5, wall.w, wall.h, 9);
+    ctx.fill();
+    drawWall(wall);
+    ctx.restore();
+  }
+
+  function drawStaticCircleShadowed(circle) {
+    ctx.save();
+    if (circle.type === 'tree') {
+      ctx.fillStyle = 'rgba(5,12,7,0.28)'; ctx.beginPath(); ctx.ellipse(circle.x + 5, circle.y + 6, circle.r, circle.r * 0.8, 0, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#553a24'; ctx.beginPath(); ctx.ellipse(circle.x, circle.y + circle.r * 0.55, circle.r * 0.18, circle.r * 0.5, 0, 0, TAU); ctx.fill();
     }
-    for (const circle of worldStatics.circles) {
-      if (!visible(circle.x, circle.y, circle.r, bounds)) continue;
-      ctx.save();
-      if (circle.type === 'tree') {
-        ctx.fillStyle = 'rgba(5,12,7,0.28)'; ctx.beginPath(); ctx.ellipse(circle.x + 5, circle.y + 6, circle.r, circle.r * 0.8, 0, 0, TAU); ctx.fill();
-        ctx.fillStyle = '#553a24'; ctx.beginPath(); ctx.ellipse(circle.x, circle.y + circle.r * 0.55, circle.r * 0.18, circle.r * 0.5, 0, 0, TAU); ctx.fill();
-      }
-      drawStaticCircle(circle);
-      ctx.restore();
-    }
+    drawStaticCircle(circle);
+    ctx.restore();
   }
 
   function drawWall(wall) {
@@ -2563,7 +2722,7 @@
     const offsetY = isSelf && self ? renderY - self.y : 0;
     drawPlayerPetals(player, offsetX, offsetY);
     ctx.save();
-    const bobPhase = (parseInt(String(player.id).replace(/\D/g, ''), 10) || 0) % 97;
+    const bobPhase = entityNumId(player.id) % 97;
     ctx.translate(renderX, renderY + Math.sin(performance.now() / 420 + bobPhase) * 1.1);
     const radius = isSelf ? B.PLAYER.RADIUS : 20;
     const hpRatio = player.maxHp > 0 ? clamp(player.hp / player.maxHp, 0, 1) : 0;
@@ -2642,15 +2801,10 @@
   }
 
   function drawNameplate(player, x, y, hpRatio, isSelf) {
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 11px "Trebuchet MS", sans-serif';
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = 'rgba(10,16,12,0.8)';
     const displayName = player.isBot ? player.name + ' [BOT]' : player.name;
-    ctx.strokeText(displayName, x, y);
-    ctx.fillStyle = isSelf ? '#fff9e9' : player.isBot ? '#9fe8ff' : '#d7e5d8';
-    ctx.fillText(displayName, x, y);
+    const fillColor = isSelf ? '#fff9e9' : player.isBot ? '#9fe8ff' : '#d7e5d8';
+    const sprite = nameplateSprite(displayName, fillColor);
+    ctx.drawImage(sprite.canvas, x - sprite.w / 2, y - sprite.baseline, sprite.w, sprite.h);
     if (!isSelf) {
       const width = 42;
       ctx.fillStyle = 'rgba(10,16,12,0.65)';
@@ -2658,43 +2812,126 @@
       ctx.fillStyle = hpRatio > 0.5 ? '#7eef6d' : hpRatio > 0.25 ? '#ffe65d' : '#ff5c5c';
       roundedRect(ctx, x - width / 2, y + 5, width * hpRatio, 5, 2.5); ctx.fill();
       if (player.squadId) {
-        ctx.fillStyle = '#72c8ff'; ctx.font = 'bold 8px sans-serif'; ctx.fillText('SQUAD', x, y + 19);
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 8px sans-serif';
+        ctx.fillStyle = '#72c8ff';
+        ctx.fillText('SQUAD', x, y + 19);
+        ctx.restore();
       }
     }
-    ctx.restore();
   }
 
+  const shadeCache = new Map();
   function shade(hex, amount) {
+    const key = hex + '|' + amount;
+    let result = shadeCache.get(key);
+    if (result !== undefined) return result;
     const value = String(hex || '#f4a6c1').replace('#', '');
     const num = parseInt(value.length === 3 ? value.split('').map(c => c + c).join('') : value, 16);
     const r = clamp(((num >> 16) & 255) + amount, 0, 255);
     const g = clamp(((num >> 8) & 255) + amount, 0, 255);
     const b = clamp((num & 255) + amount, 0, 255);
-    return 'rgb(' + r + ',' + g + ',' + b + ')';
+    result = 'rgb(' + r + ',' + g + ',' + b + ')';
+    if (shadeCache.size > 1024) shadeCache.clear();
+    shadeCache.set(key, result);
+    return result;
+  }
+
+  // Text labels are rasterized once into sprite canvases; per frame they cost
+  // one drawImage instead of strokeText + fillText + measureText per mob.
+  const textMeasureCtx = document.createElement('canvas').getContext('2d');
+  const textSpriteCache = new Map();
+  const portalLabelWidths = new Map();
+  const numericIdCache = new Map();
+  function measureTextWidth(text, font) {
+    textMeasureCtx.font = font;
+    return textMeasureCtx.measureText(text).width;
+  }
+  function textSprite(key, width, height, draw) {
+    let sprite = textSpriteCache.get(key);
+    if (sprite) return sprite;
+    const scale = 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(width * scale);
+    canvas.height = Math.ceil(height * scale);
+    const c = canvas.getContext('2d');
+    c.scale(scale, scale);
+    draw(c);
+    sprite = { canvas, w: width, h: height };
+    if (textSpriteCache.size >= 384) textSpriteCache.delete(textSpriteCache.keys().next().value);
+    textSpriteCache.set(key, sprite);
+    return sprite;
+  }
+  function entityNumId(id) {
+    let v = numericIdCache.get(id);
+    if (v === undefined) {
+      v = parseInt(String(id).replace(/\D/g, ''), 10) || 0;
+      if (numericIdCache.size > 4096) numericIdCache.clear();
+      numericIdCache.set(id, v);
+    }
+    return v;
+  }
+  const FLY_SHAPES = new Set(['bee', 'wasp', 'hornet', 'fly', 'moth', 'firefly', 'mosquito']);
+  const ROTATING_SHAPES = new Set(['rat', 'leech', 'silverfish', 'mosquito', 'locust', 'fly']);
+  const SQUISH_SHAPES = new Set(['slime', 'jellyfish', 'starfish']);
+
+  function mobLabelSprite(mob, def, rarity) {
+    const boss = !!mob.boss;
+    const key = 'mob|' + mob.defId + '|' + mob.rarity + '|' + (boss ? 1 : 0);
+    let sprite = textSpriteCache.get(key);
+    if (sprite) return sprite;
+    const nameFont = '900 ' + (boss ? 12 : 10) + 'px "Trebuchet MS", sans-serif';
+    const rarityFont = '900 ' + (boss ? 10 : 9) + 'px "Trebuchet MS", sans-serif';
+    const rarityLabel = rarity.name.toUpperCase();
+    const nameW = measureTextWidth(def.name, nameFont);
+    const rarityW = measureTextWidth(rarityLabel, rarityFont);
+    const w = Math.ceil(Math.max(nameW, rarityW)) + 8;
+    const nameBaseline = (boss ? 12 : 10) + 3;
+    const rarityBaseline = nameBaseline + (boss ? 13 : 11);
+    const h = rarityBaseline + 6;
+    sprite = textSprite(key, w, h, c => {
+      c.textAlign = 'center';
+      c.strokeStyle = 'rgba(8,12,9,0.88)';
+      c.font = nameFont; c.lineWidth = 3.5;
+      c.strokeText(def.name, w / 2, nameBaseline);
+      c.fillStyle = '#fff9e9';
+      c.fillText(def.name, w / 2, nameBaseline);
+      c.font = rarityFont; c.lineWidth = 3;
+      c.strokeText(rarityLabel, w / 2, rarityBaseline);
+      c.fillStyle = rarity.color;
+      c.fillText(rarityLabel, w / 2, rarityBaseline);
+      c.fillRect(w / 2 - rarityW / 2, rarityBaseline + 3, rarityW, 2);
+    });
+    sprite.nameBaseline = nameBaseline;
+    return sprite;
+  }
+
+  function nameplateSprite(displayName, fillColor) {
+    const key = 'name|' + displayName + '|' + fillColor;
+    let sprite = textSpriteCache.get(key);
+    if (sprite) return sprite;
+    const font = 'bold 11px "Trebuchet MS", sans-serif';
+    const w = Math.ceil(measureTextWidth(displayName, font)) + 8;
+    const h = 16;
+    const baseline = 12;
+    sprite = textSprite(key, w, h, c => {
+      c.textAlign = 'center';
+      c.font = font;
+      c.lineWidth = 3;
+      c.strokeStyle = 'rgba(10,16,12,0.8)';
+      c.strokeText(displayName, w / 2, baseline);
+      c.fillStyle = fillColor;
+      c.fillText(displayName, w / 2, baseline);
+    });
+    sprite.baseline = baseline;
+    return sprite;
   }
 
   function drawMobLabel(mob, def, rarity) {
-    const radius = mob.radius || 18;
-    const nameY = mob.y + radius + 14;
-    const rarityY = nameY + (mob.boss ? 13 : 11);
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.font = '900 ' + (mob.boss ? 12 : 10) + 'px "Trebuchet MS", sans-serif';
-    ctx.lineWidth = 3.5;
-    ctx.strokeStyle = 'rgba(8,12,9,0.88)';
-    ctx.strokeText(def.name, mob.x, nameY);
-    ctx.fillStyle = '#fff9e9';
-    ctx.fillText(def.name, mob.x, nameY);
-    const rarityLabel = rarity.name.toUpperCase();
-    ctx.font = '900 ' + (mob.boss ? 10 : 9) + 'px "Trebuchet MS", sans-serif';
-    ctx.lineWidth = 3;
-    ctx.strokeText(rarityLabel, mob.x, rarityY);
-    ctx.fillStyle = rarity.color;
-    ctx.fillText(rarityLabel, mob.x, rarityY);
-    const textWidth = ctx.measureText(rarityLabel).width;
-    ctx.fillStyle = rarity.color;
-    ctx.fillRect(mob.x - textWidth / 2, rarityY + 3, textWidth, 2);
-    ctx.restore();
+    const sprite = mobLabelSprite(mob, def, rarity);
+    const nameY = mob.y + (mob.radius || 18) + 14;
+    ctx.drawImage(sprite.canvas, mob.x - sprite.w / 2, nameY - sprite.nameBaseline, sprite.w, sprite.h);
   }
 
   function drawMobEntity(mob, time) {
@@ -2702,7 +2939,6 @@
     if (!def) return;
     const rarity = B.getRarity(mob.rarity || 0);
     ctx.save();
-    if (mob.rarity >= 3) { ctx.shadowColor = rarity.color; ctx.shadowBlur = 6 + mob.rarity * 2; }
     if (mob.boss) {
       const pulse = 0.5 + Math.sin(time * 3 + mob.x * 0.01) * 0.2;
       ctx.strokeStyle = hexAlpha(rarity.color, 0.35 + pulse * 0.25);
@@ -2712,11 +2948,11 @@
       ctx.beginPath(); ctx.arc(mob.x, mob.y, (mob.radius || 30) + 19, 0, TAU); ctx.stroke();
     }
     // Animation state: hover-bob for flyers, stride-hop for walkers, per-mob phase.
-    const numericId = parseInt(String(mob.id).replace(/\D/g, ''), 10) || 0;
+    const numericId = entityNumId(mob.id);
     const phase = (numericId % 97) / 97 * Math.PI * 2;
     const mobSpeed = Math.hypot(mob.vx || 0, mob.vy || 0);
     const isMoving = mobSpeed > 18;
-    const flyShape = ['bee', 'wasp', 'hornet', 'fly', 'moth', 'firefly', 'mosquito'].includes(def.visual.shape);
+    const flyShape = FLY_SHAPES.has(def.visual.shape);
     const stride = Math.sin(time * 9 + phase * 7);
     const bobY = flyShape ? Math.sin(time * 11 + phase * 9) * 3
       : isMoving ? -Math.abs(stride) * 2
@@ -2752,10 +2988,10 @@
       const mobR = mob.radius || 20;
       ctx.save();
       ctx.translate(mob.x, mob.y + bobY);
-      const baseRot = ['rat', 'leech', 'silverfish', 'mosquito', 'locust', 'fly'].includes(def.visual.shape) ? (mob.angle || 0) : 0;
+      const baseRot = ROTATING_SHAPES.has(def.visual.shape) ? (mob.angle || 0) : 0;
       const tilt = flyShape ? Math.sin(time * 17 + phase * 9) * 0.07 : (isMoving ? stride * 0.055 : Math.sin(time * 2 + phase) * 0.02);
       ctx.rotate(baseRot + tilt);
-      if (['slime', 'jellyfish', 'starfish'].includes(def.visual.shape)) {
+      if (SQUISH_SHAPES.has(def.visual.shape)) {
         const sq = Math.sin(time * 8 + phase * 7) * (isMoving ? 0.13 : 0.05);
         ctx.scale(1 + sq, 1 - sq);
       }
@@ -2801,10 +3037,17 @@
     drawMobLabel(mob, def, rarity);
   }
 
+  const hexRgbCache = new Map();
   function hexAlpha(hex, alpha) {
-    const value = String(hex || '#ffffff').replace('#', '');
-    const num = parseInt(value.length === 3 ? value.split('').map(c => c + c).join('') : value, 16);
-    return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + alpha + ')';
+    let rgb = hexRgbCache.get(hex);
+    if (rgb === undefined) {
+      const value = String(hex || '#ffffff').replace('#', '');
+      const num = parseInt(value.length === 3 ? value.split('').map(c => c + c).join('') : value, 16);
+      rgb = ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255);
+      if (hexRgbCache.size > 1024) hexRgbCache.clear();
+      hexRgbCache.set(hex, rgb);
+    }
+    return 'rgba(' + rgb + ',' + alpha + ')';
   }
 
   function drawEntityHealthBar(x, y, width, hp, maxHp, color, boss) {
@@ -3155,8 +3398,9 @@
     } else {
       ctx.translate(projectile.x, projectile.y);
       ctx.rotate(Math.atan2(dirY, dirX));
+      ctx.fillStyle = hexAlpha(projectile.color || '#ffe65d', 0.3);
+      ctx.beginPath(); ctx.ellipse(0, 0, projectile.radius * 2.1, projectile.radius * 1.15, 0, 0, TAU); ctx.fill();
       ctx.fillStyle = projectile.color || '#ffe65d';
-      ctx.shadowColor = projectile.color || '#ffe65d'; ctx.shadowBlur = 8;
       ctx.beginPath(); ctx.ellipse(0, 0, projectile.radius * 1.4, projectile.radius * 0.75, 0, 0, TAU); ctx.fill();
       ctx.strokeStyle = 'rgba(20,32,24,0.55)'; ctx.lineWidth = 1; ctx.stroke();
     }
@@ -3170,13 +3414,14 @@
     if (pickup.type === 'xp') {
       const size = clamp(4 + Math.log2(1 + (pickup.value || 1)) * 2.1, 5, 12);
       ctx.rotate(time * 0.8 + pickup.x * 0.01);
-      ctx.fillStyle = '#8ee8ff'; ctx.shadowColor = '#8ee8ff'; ctx.shadowBlur = 10;
+      ctx.fillStyle = 'rgba(142, 232, 255, 0.25)';
+      polygon(ctx, [[0, -size * 1.55], [size * 1.1, 0], [0, size * 1.55], [-size * 1.1, 0]]); ctx.fill();
+      ctx.fillStyle = '#8ee8ff';
       polygon(ctx, [[0, -size], [size * 0.7, 0], [0, size], [-size * 0.7, 0]]); ctx.fill();
       ctx.strokeStyle = 'rgba(20,32,24,0.6)'; ctx.lineWidth = 1; ctx.stroke();
       ctx.fillStyle = 'rgba(255,255,255,0.7)'; polygon(ctx, [[0, -size * 0.6], [size * 0.28, 0], [0, size * 0.2], [-size * 0.28, 0]]); ctx.fill();
     } else {
       const rarity = B.getRarity(pickup.rarity || 0);
-      ctx.shadowColor = rarity.color; ctx.shadowBlur = 8;
       ctx.fillStyle = hexAlpha(rarity.color, 0.22);
       ctx.beginPath(); ctx.arc(0, 0, 15, 0, TAU); ctx.fill();
       ctx.strokeStyle = rarity.color; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, 15, 0, TAU); ctx.stroke();
@@ -3296,20 +3541,19 @@
       ctx.fillRect(particle.x - half, particle.y - half, half * 2, half * 2);
     }
     ctx.globalAlpha = 1;
-    for (const text of state.texts) {
-      const alpha = clamp(text.life / text.maxLife, 0, 1);
-      ctx.globalAlpha = alpha;
+    if (state.texts.length) {
       ctx.textAlign = 'center';
       ctx.font = '900 13px "Trebuchet MS", sans-serif';
       ctx.lineWidth = 3.5;
       ctx.strokeStyle = 'rgba(8,12,9,0.8)';
-      ctx.strokeText(text.text, text.x, text.y);
-      ctx.fillStyle = 'rgba(8,12,9,0.9)';
-      ctx.fillText(text.text, text.x + 2, text.y + 2);
-      ctx.fillStyle = text.color;
-      ctx.fillText(text.text, text.x, text.y);
+      for (const text of state.texts) {
+        ctx.globalAlpha = clamp(text.life / text.maxLife, 0, 1);
+        ctx.strokeText(text.text, text.x, text.y);
+        ctx.fillStyle = text.color;
+        ctx.fillText(text.text, text.x, text.y);
+      }
+      ctx.globalAlpha = 1;
     }
-    ctx.globalAlpha = 1;
   }
 
   // -------------------------------------------------------------------------

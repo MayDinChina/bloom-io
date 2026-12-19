@@ -298,7 +298,6 @@ kbd {
   border-radius: 10px;
   background: var(--panel);
   box-shadow: 0 5px 0 rgba(7, 12, 8, 0.85), 0 13px 28px rgba(0,0,0,0.3), inset 0 0 0 2px rgba(255,249,233,0.08);
-  backdrop-filter: blur(8px);
   color: var(--cream);
 }
 
@@ -341,11 +340,11 @@ kbd {
 .bar { position: relative; overflow: hidden; border: 2px solid #0e1710; border-radius: 7px; background: #352d32; box-shadow: inset 0 2px 3px rgba(0,0,0,0.35); }
 .health-bar { height: 20px; margin-bottom: 5px; }
 .xp-bar { height: 14px; }
-.bar-fill { position: absolute; inset: 0 auto 0 0; width: 0%; border-radius: 4px; transition: width 0.13s linear; }
+.bar-fill { position: absolute; inset: 0; border-radius: 4px; transform: scaleX(0); transform-origin: left center; transition: transform 0.13s linear; will-change: transform; }
 .health-bar .bar-fill {
   background: repeating-linear-gradient(90deg, rgba(255,255,255,0.20) 0 6px, rgba(255,255,255,0) 6px 12px), linear-gradient(180deg, #ff8f84, #e54242);
 }
-.shield-fill { left: auto; right: 0; background: linear-gradient(180deg, #dffcff, #72d8ee) !important; opacity: 0.9; }
+.shield-fill { transform-origin: right center; background: linear-gradient(180deg, #dffcff, #72d8ee) !important; opacity: 0.9; }
 .xp-bar .bar-fill {
   background: repeating-linear-gradient(90deg, rgba(255,255,255,0.22) 0 5px, rgba(255,255,255,0) 5px 10px), linear-gradient(180deg, #9bf2ff, #4cb8d5);
 }
@@ -374,14 +373,13 @@ kbd {
   border-radius: 12px;
   background: rgba(35, 17, 22, 0.92);
   box-shadow: 0 5px 0 rgba(7, 12, 8, 0.7), 0 12px 32px rgba(0,0,0,0.3);
-  backdrop-filter: blur(7px);
 }
 .boss-heading { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; white-space: nowrap; overflow: hidden; }
 .boss-heading span:first-child { padding: 2px 5px; border-radius: 4px; background: var(--pink); color: #fff; font-size: 8px; font-weight: 900; letter-spacing: 1px; }
 .boss-heading strong { font-family: var(--font-round); font-size: 15px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .boss-heading span:last-child { font-size: 9px; color: #e8bdc8; }
 .boss-bar { height: 15px; overflow: hidden; border: 2px solid #110c10; border-radius: 5px; background: #2b1a24; }
-#boss-fill { width: 100%; height: 100%; background: linear-gradient(180deg, #ff749d, #b91d54); transition: width 0.1s linear; }
+#boss-fill { width: 100%; height: 100%; background: linear-gradient(180deg, #ff749d, #b91d54); transform-origin: left center; transition: transform 0.1s linear; will-change: transform; }
 
 .map-panel {
   position: absolute;
@@ -441,7 +439,6 @@ kbd {
   border-radius: 14px;
   background: rgba(18, 29, 22, 0.9);
   box-shadow: 0 5px 0 rgba(7,12,8,0.75), 0 13px 28px rgba(0,0,0,0.25);
-  backdrop-filter: blur(8px);
 }
 .hotbar-row-label { display: flex; justify-content: space-between; align-items: center; padding: 0 2px 3px; font-size: 7px; font-weight: 900; letter-spacing: 1px; color: #92ab96; }
 .hotbar-row-label.reserve-label { padding-top: 5px; }
@@ -614,7 +611,6 @@ kbd {
   display: grid;
   place-items: center;
   background: radial-gradient(circle at center, rgba(76, 11, 21, 0.25), rgba(3, 7, 4, 0.72));
-  backdrop-filter: blur(2px);
   z-index: 20;
   pointer-events: none;
 }
@@ -667,7 +663,6 @@ kbd {
   place-items: center;
   padding: 20px;
   background: rgba(5, 10, 7, 0.66);
-  backdrop-filter: blur(5px);
 }
 .modal-card {
   position: relative;
