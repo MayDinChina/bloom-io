@@ -98,7 +98,8 @@
     portals: B.PORTALS || [],
     bosses: [],
     leaderboard: [],
-    settings: { mouseFollow: false, sound: true },
+    settings: { mouseFollow: false, sound: true, music: true, musicVolume: 0.25 },
+    settingsOpen: false,
     keys: new Set(),
     mouse: { x: window.innerWidth / 2, y: window.innerHeight / 2, worldX: B.WORLD.SPAWN_X, worldY: B.WORLD.SPAWN_Y, left: false, right: false },
     camera: { x: B.WORLD.CENTER, y: B.WORLD.CENTER, zoom: 1 },
@@ -118,6 +119,18 @@
     texts: [],
     minimapCache: null
   };
+  try {
+    const savedSettings = JSON.parse(localStorage.getItem('bloom_settings') || 'null');
+    if (savedSettings && typeof savedSettings === 'object') {
+      if (typeof savedSettings.sound === 'boolean') state.settings.sound = savedSettings.sound;
+      if (typeof savedSettings.music === 'boolean') state.settings.music = savedSettings.music;
+      if (Number.isFinite(savedSettings.musicVolume)) state.settings.musicVolume = clamp(savedSettings.musicVolume, 0, 1);
+      if (typeof savedSettings.mouseFollow === 'boolean') state.settings.mouseFollow = savedSettings.mouseFollow;
+    }
+  } catch (_) {}
+  function saveSettings() {
+    try { localStorage.setItem('bloom_settings', JSON.stringify(state.settings)); } catch (_) {}
+  }
 
   // -------------------------------------------------------------------------
   // Small utilities
@@ -159,20 +172,68 @@
   // Web Audio synthesis
   // -------------------------------------------------------------------------
   class SoundEngine {
-    constructor() { this.ctx = null; this.enabled = true; this.lastPlayed = {}; this.master = null; }
+    constructor() {
+      this.ctx = null; this.enabled = true; this.lastPlayed = {}; this.master = null;
+      this.musicBus = null; this.musicEnabled = true; this.musicVolume = 0.25;
+      this.musicTimer = null; this.musicStep = 0;
+    }
     init() {
       if (this.ctx) {
         if (this.ctx.state === 'suspended') this.ctx.resume();
+        if (this.musicEnabled) this.scheduleMusicStep();
         return;
       }
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
       this.master = this.ctx.createGain();
-      this.master.gain.value = 0.24;
+      this.master.gain.value = this.enabled ? 0.24 : 0;
       this.master.connect(this.ctx.destination);
+      this.musicBus = this.ctx.createGain();
+      this.musicBus.gain.value = this.musicEnabled ? this.musicVolume * 0.12 : 0;
+      this.musicBus.connect(this.ctx.destination);
+      if (this.musicEnabled) this.scheduleMusicStep();
     }
-    setEnabled(value) { this.enabled = value; if (this.master) this.master.gain.value = value ? 0.24 : 0; }
+    setEnabled(value) {
+      this.enabled = !!value;
+      if (this.master && this.ctx) this.master.gain.setTargetAtTime(this.enabled ? 0.24 : 0, this.ctx.currentTime, 0.04);
+    }
+    setMusicEnabled(value) {
+      this.musicEnabled = !!value;
+      if (this.musicBus && this.ctx) this.musicBus.gain.setTargetAtTime(this.musicEnabled ? this.musicVolume * 0.12 : 0, this.ctx.currentTime, 0.2);
+      if (this.musicEnabled) this.scheduleMusicStep();
+      else if (this.musicTimer) { clearTimeout(this.musicTimer); this.musicTimer = null; }
+    }
+    setMusicVolume(value) {
+      this.musicVolume = clamp(Number(value) || 0, 0, 1);
+      if (this.musicBus && this.ctx) this.musicBus.gain.setTargetAtTime(this.musicEnabled ? this.musicVolume * 0.12 : 0, this.ctx.currentTime, 0.08);
+    }
+    scheduleMusicStep() {
+      if (!this.ctx || !this.musicEnabled || this.musicTimer) return;
+      const notes = [261.63, 329.63, 392, 493.88, 392, 329.63, 293.66, 349.23, 440, 523.25, 440, 349.23];
+      const play = () => {
+        this.musicTimer = null;
+        if (!this.ctx || !this.musicEnabled) return;
+        const when = this.ctx.currentTime + 0.03;
+        const note = notes[this.musicStep % notes.length];
+        const pairs = [[note, 0.14], [note * 0.5, 0.06]];
+        if (this.musicStep % 4 === 0) pairs.push([note * 1.5, 0.035]);
+        for (const [frequency, volume] of pairs) {
+          const oscillator = this.ctx.createOscillator();
+          const envelope = this.ctx.createGain();
+          oscillator.type = 'sine';
+          oscillator.frequency.setValueAtTime(frequency, when);
+          envelope.gain.setValueAtTime(0.0001, when);
+          envelope.gain.exponentialRampToValueAtTime(volume, when + 0.22);
+          envelope.gain.exponentialRampToValueAtTime(0.0001, when + 1.7);
+          oscillator.connect(envelope); envelope.connect(this.musicBus);
+          oscillator.start(when); oscillator.stop(when + 1.75);
+        }
+        this.musicStep++;
+        if (this.musicEnabled) this.musicTimer = setTimeout(play, 1450);
+      };
+      play();
+    }
     throttle(key, ms) {
       const now = performance.now();
       if (this.lastPlayed[key] && now - this.lastPlayed[key] < ms) return false;
@@ -243,6 +304,20 @@
   }
   const sound = new SoundEngine();
   sound.enabled = state.settings.sound;
+  sound.musicEnabled = state.settings.music;
+  sound.musicVolume = state.settings.musicVolume;
+  document.addEventListener('visibilitychange', () => {
+    if (!sound.ctx || !sound.musicBus || !sound.musicEnabled) return;
+    if (document.hidden) {
+      if (sound.musicTimer) clearTimeout(sound.musicTimer);
+      sound.musicTimer = null;
+      sound.musicBus.gain.setTargetAtTime(0, sound.ctx.currentTime, 0.1);
+    } else {
+      sound.ctx.resume();
+      sound.musicBus.gain.setTargetAtTime(sound.musicVolume * 0.12, sound.ctx.currentTime, 0.3);
+      sound.scheduleMusicStep();
+    }
+  });
 
   // -------------------------------------------------------------------------
   // Entity interpolation
@@ -1204,7 +1279,7 @@
   function groupInventoryItems(items) {
     const groups = new Map();
     for (const item of items) {
-      const key = item.petal.petalId + '|' + item.petal.rarity;
+      const key = B.petalStackKey(item.petal.petalId, item.petal.rarity);
       if (!groups.has(key)) groups.set(key, { petalId: item.petal.petalId, rarity: item.petal.rarity, items: [], first: item });
       groups.get(key).items.push(item);
     }
@@ -1502,6 +1577,29 @@
   function closeSquad() {
     state.squadOpen = false;
     $('squad-modal').classList.add('hidden');
+  }
+
+  function renderSettings() {
+    const musicToggle = $('music-toggle');
+    const effectsToggle = $('effects-toggle');
+    const volume = $('music-volume');
+    const volumeValue = $('music-volume-value');
+    if (musicToggle) musicToggle.textContent = state.settings.music ? 'ON' : 'OFF';
+    if (effectsToggle) effectsToggle.textContent = state.settings.sound ? 'ON' : 'OFF';
+    if (volume) volume.value = String(Math.round(state.settings.musicVolume * 100));
+    if (volumeValue) volumeValue.textContent = Math.round(state.settings.musicVolume * 100) + '%';
+  }
+
+  function openSettings() {
+    state.settingsOpen = true;
+    sound.init();
+    $('settings-modal').classList.remove('hidden');
+    renderSettings();
+  }
+
+  function closeSettings() {
+    state.settingsOpen = false;
+    $('settings-modal').classList.add('hidden');
   }
 
   function renderSquad() {
@@ -2497,6 +2595,7 @@
     sctx.scale(SPRITE_SCALE, SPRITE_SCALE);
     sctx.translate(16, 16);
     drawMobShape(sctx, def.visual.shape, def.visual, { closed: false, expanded: false, angle: 0 }, 11, animFrame * 0.6);
+    if (def.visual.marking) drawMobMarking(sctx, def.visual.marking, def.visual.accent, 11);
     return cacheSprite(mobSpriteCache, key, sprite, SPRITE_CACHE_LIMIT);
   }
 
@@ -2871,10 +2970,45 @@
         context.fillStyle = c; circle(0, 0, 9); context.strokeStyle = '#142018'; strokeCircle(0, 0, 9);
         break;
     }
+    if (visual.motif) drawPetalMotif(context, visual.motif, a);
     if (hpRatio !== undefined && hpRatio < 0.45) {
       context.strokeStyle = 'rgba(10,10,10,0.65)';
       context.lineWidth = 0.9;
       context.beginPath(); context.moveTo(-6, -8); context.lineTo(-2, -2); context.lineTo(-5, 3); context.moveTo(5, -5); context.lineTo(2, 2); context.stroke();
+    }
+    context.restore();
+  }
+
+  function drawPetalMotif(context, motif, accent) {
+    context.save();
+    context.strokeStyle = accent;
+    context.fillStyle = accent;
+    context.lineWidth = 1.7;
+    if (motif === 'flame') {
+      context.beginPath(); context.moveTo(-6, 6); context.lineTo(-2, 1); context.lineTo(-1, 5); context.lineTo(3, -6); context.lineTo(7, 2); context.lineTo(4, 7); context.closePath(); context.stroke();
+    } else if (motif === 'venom') {
+      for (let i = 0; i < 3; i++) { const y = -5 + i * 5; context.beginPath(); context.arc(i % 2 ? 3 : -3, y, 1.6, 0, TAU); context.fill(); }
+      context.beginPath(); context.moveTo(-5, 6); context.quadraticCurveTo(0, -1, 5, 6); context.stroke();
+    } else if (motif === 'rime') {
+      for (let i = 0; i < 3; i++) { const a = i * Math.PI / 3; context.beginPath(); context.moveTo(Math.cos(a) * 7, Math.sin(a) * 7); context.lineTo(-Math.cos(a) * 7, -Math.sin(a) * 7); context.stroke(); }
+    } else if (motif === 'sunder') {
+      context.beginPath(); context.moveTo(-6, -7); context.lineTo(-1, -2); context.lineTo(-4, 2); context.lineTo(2, 4); context.lineTo(5, 8); context.moveTo(1, -2); context.lineTo(6, -6); context.stroke();
+    } else if (motif === 'siphon') {
+      context.beginPath(); context.arc(0, 0, 5, -2.2, 2.2); context.moveTo(5, 0); context.lineTo(8, 0); context.lineTo(6, -2); context.moveTo(5, 0); context.lineTo(6, 2); context.stroke();
+    } else if (motif === 'storm') {
+      context.beginPath(); context.moveTo(2, -8); context.lineTo(-4, 0); context.lineTo(1, 0); context.lineTo(-2, 8); context.lineTo(6, -2); context.lineTo(1, -2); context.closePath(); context.fill();
+    } else if (motif === 'rupture') {
+      for (let i = 0; i < 6; i++) { const a = i / 6 * TAU; context.beginPath(); context.moveTo(Math.cos(a) * 3, Math.sin(a) * 3); context.lineTo(Math.cos(a) * 8, Math.sin(a) * 8); context.stroke(); }
+      context.beginPath(); context.arc(0, 0, 2, 0, TAU); context.fill();
+    } else if (motif === 'gravity') {
+      context.beginPath(); context.arc(0, 0, 6, -2.4, 1.5); context.stroke();
+      context.beginPath(); context.arc(0, 0, 2, 0, TAU); context.fill();
+      context.beginPath(); context.arc(6, -4, 1.5, 0, TAU); context.fill();
+    } else if (motif === 'aegis') {
+      context.beginPath(); context.moveTo(0, -8); context.lineTo(7, -5); context.lineTo(6, 2); context.lineTo(0, 8); context.lineTo(-6, 2); context.lineTo(-7, -5); context.closePath(); context.stroke();
+      context.beginPath(); context.moveTo(0, -4); context.lineTo(0, 4); context.moveTo(-3, 0); context.lineTo(3, 0); context.stroke();
+    } else if (motif === 'quickstep') {
+      for (let i = 0; i < 3; i++) { context.beginPath(); context.moveTo(-8, -5 + i * 5); context.lineTo(3, -5 + i * 5); context.lineTo(0, -7 + i * 5); context.moveTo(3, -5 + i * 5); context.lineTo(0, -3 + i * 5); context.stroke(); }
     }
     context.restore();
   }
@@ -3269,6 +3403,37 @@
     }
   }
 
+  function drawMobMarking(context, marking, accent, r) {
+    context.save();
+    context.strokeStyle = accent;
+    context.fillStyle = accent;
+    context.lineWidth = 1.4;
+    if (marking === 'scout') {
+      for (let i = 0; i < 3; i++) { context.beginPath(); context.moveTo(-r * 0.6, -r * 0.45 + i * r * 0.42); context.lineTo(r * 0.1, -r * 0.45 + i * r * 0.42); context.stroke(); }
+    } else if (marking === 'aegis') {
+      context.beginPath(); context.moveTo(0, -r * 0.68); context.lineTo(r * 0.58, -r * 0.35); context.lineTo(r * 0.42, r * 0.38); context.lineTo(0, r * 0.68); context.lineTo(-r * 0.42, r * 0.38); context.lineTo(-r * 0.58, -r * 0.35); context.closePath(); context.stroke();
+    } else if (marking === 'venom') {
+      for (let i = 0; i < 3; i++) { context.beginPath(); context.arc(-r * 0.36 + i * r * 0.36, Math.sin(i * 2) * r * 0.22, r * 0.12, 0, TAU); context.fill(); }
+    } else if (marking === 'flame') {
+      context.beginPath(); context.moveTo(-r * 0.3, r * 0.48); context.lineTo(-r * 0.12, 0); context.lineTo(r * 0.05, r * 0.25); context.lineTo(r * 0.28, -r * 0.48); context.lineTo(r * 0.42, r * 0.38); context.stroke();
+    } else if (marking === 'mender') {
+      context.fillRect(-r * 0.11, -r * 0.52, r * 0.22, r * 1.04);
+      context.fillRect(-r * 0.52, -r * 0.11, r * 1.04, r * 0.22);
+    } else if (marking === 'rupture') {
+      for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2; context.beginPath(); context.moveTo(Math.cos(a) * r * 0.15, Math.sin(a) * r * 0.15); context.lineTo(Math.cos(a) * r * 0.62, Math.sin(a) * r * 0.62); context.stroke(); }
+    } else if (marking === 'split') {
+      context.beginPath(); context.moveTo(0, -r * 0.58); context.lineTo(0, 0); context.lineTo(-r * 0.48, r * 0.5); context.moveTo(0, 0); context.lineTo(r * 0.48, r * 0.5); context.stroke();
+    } else if (marking === 'ranged') {
+      context.beginPath(); context.moveTo(-r * 0.5, 0); context.lineTo(r * 0.45, 0); context.lineTo(r * 0.1, -r * 0.28); context.moveTo(r * 0.45, 0); context.lineTo(r * 0.1, r * 0.28); context.stroke();
+    } else if (marking === 'summon') {
+      for (let i = 0; i < 3; i++) context.fillRect(-r * 0.46 + i * r * 0.46, r * 0.26 + Math.abs(i - 1) * -r * 0.2, r * 0.18, r * 0.18);
+    } else if (marking === 'phase') {
+      context.beginPath(); context.arc(0, 0, r * 0.58, 0.2, 4.7); context.stroke();
+      context.beginPath(); context.moveTo(r * 0.25, -r * 0.5); context.lineTo(r * 0.62, -r * 0.55); context.lineTo(r * 0.47, -r * 0.2); context.stroke();
+    }
+    context.restore();
+  }
+
   function drawMobShape(context, shape, visual, mob, r, time) {
     const c = context.createLinearGradient(-r * 0.75, -r, r * 0.8, r);
     c.addColorStop(0, shade(visual.color, 38));
@@ -3290,6 +3455,25 @@
       }
     };
     switch (shape) {
+      case 'needle':
+        context.fillStyle = c; polygon(context, [[-r * 1.05, 0], [-r * 0.35, -r * 0.38], [r * 0.9, -r * 0.18], [r * 1.2, 0], [r * 0.9, r * 0.18], [-r * 0.35, r * 0.38]]); context.fill(); context.stroke();
+        context.fillStyle = a; polygon(context, [[r * 0.15, -r * 0.22], [r * 0.72, 0], [r * 0.15, r * 0.22]]); context.fill();
+        break;
+      case 'rock':
+        context.fillStyle = c; polygon(context, [[-r * 0.9, r * 0.45], [-r * 0.72, -r * 0.48], [-r * 0.18, -r * 0.86], [r * 0.62, -r * 0.6], [r * 0.92, r * 0.12], [r * 0.45, r * 0.78], [-r * 0.38, r * 0.8]]); context.fill(); context.stroke();
+        context.strokeStyle = a; context.beginPath(); context.moveTo(-r * 0.3, -r * 0.35); context.lineTo(r * 0.05, r * 0.08); context.lineTo(r * 0.45, -r * 0.1); context.stroke();
+        break;
+      case 'pincer':
+        context.fillStyle = c; ellipse(0, 0, r * 0.56, r * 0.48, 0);
+        context.strokeStyle = ink; context.beginPath(); context.ellipse(0, 0, r * 0.56, r * 0.48, 0, 0, TAU); context.stroke();
+        context.fillStyle = a; polygon(context, [[-r * 0.35, -r * 0.18], [-r * 1.05, -r * 0.78], [-r * 0.85, -r * 0.15], [-r * 0.25, 0]]); context.fill(); context.stroke();
+        polygon(context, [[-r * 0.35, r * 0.18], [-r * 1.05, r * 0.78], [-r * 0.85, r * 0.15], [-r * 0.25, 0]]); context.fill(); context.stroke();
+        break;
+      case 'dahlia':
+        context.fillStyle = c;
+        for (let i = 0; i < 10; i++) { const a = i / 10 * TAU; ellipse(Math.cos(a) * r * 0.4, Math.sin(a) * r * 0.4, r * 0.32, r * 0.18, a); }
+        context.fillStyle = a; circle(0, 0, r * 0.27); context.strokeStyle = ink; strokeCircle(0, 0, r * 0.27);
+        break;
       case 'ladybug':
         context.fillStyle = 'rgba(10,15,12,0.25)'; ellipse(3, r * 0.6, r * 0.8, r * 0.3, 0);
         context.fillStyle = c; ellipse(0, 0, r * 0.85, r * 0.68, 0);
@@ -3901,7 +4085,7 @@
   };
 
   function isUiBlocked() {
-    return state.craft.open || state.squadOpen || state.inventoryOpen || (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA'));
+    return state.craft.open || state.squadOpen || state.inventoryOpen || state.settingsOpen || (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA'));
   }
 
   function updateMobileStick(stick, event) {
@@ -4053,6 +4237,7 @@
       if (state.craft.open) closeCraft();
       if (state.squadOpen) closeSquad();
       if (state.inventoryOpen) closeInventory();
+      if (state.settingsOpen) closeSettings();
       $('tooltip').classList.add('hidden');
       return;
     }
@@ -4070,7 +4255,7 @@
       if (state.squadOpen) closeSquad(); else openSquad();
       return;
     }
-    if (state.craft.open || state.squadOpen || state.inventoryOpen) return;
+    if (state.craft.open || state.squadOpen || state.inventoryOpen || state.settingsOpen) return;
     if (MOVE_KEYS.has(key) || key === ' ' || key === 'shift') {
       state.keys.add(key);
       if (key === ' ') event.preventDefault();
@@ -4330,16 +4515,40 @@
     $('inventory-button').addEventListener('click', () => state.inventoryOpen ? closeInventory() : openInventory());
     $('craft-button').addEventListener('click', () => state.craft.open ? closeCraft() : openCraft());
     $('squad-button').addEventListener('click', () => state.squadOpen ? closeSquad() : openSquad());
+    $('settings-button').addEventListener('click', () => state.settingsOpen ? closeSettings() : openSettings());
+    $('mouse-toggle-state').textContent = state.settings.mouseFollow ? 'ON' : 'OFF';
+    $('mouse-toggle-state').style.color = state.settings.mouseFollow ? '#7eef6d' : '#ffe65d';
+    $('sound-toggle-state').textContent = state.settings.sound ? 'ON' : 'OFF';
+    $('sound-toggle-state').style.color = state.settings.sound ? '#7eef6d' : '#ff8585';
+    renderSettings();
+    $('music-toggle').addEventListener('click', () => {
+      state.settings.music = !state.settings.music;
+      sound.setMusicEnabled(state.settings.music);
+      saveSettings(); renderSettings();
+    });
+    $('music-volume').addEventListener('input', event => {
+      state.settings.musicVolume = clamp(Number(event.target.value) / 100, 0, 1);
+      sound.setMusicVolume(state.settings.musicVolume);
+      saveSettings(); renderSettings();
+    });
+    $('effects-toggle').addEventListener('click', () => {
+      state.settings.sound = !state.settings.sound;
+      sound.setEnabled(state.settings.sound);
+      $('sound-toggle-state').textContent = state.settings.sound ? 'ON' : 'OFF';
+      renderSettings(); saveSettings();
+    });
     $('mouse-button').addEventListener('click', () => {
       state.settings.mouseFollow = !state.settings.mouseFollow;
       $('mouse-toggle-state').textContent = state.settings.mouseFollow ? 'ON' : 'OFF';
       $('mouse-toggle-state').style.color = state.settings.mouseFollow ? '#7eef6d' : '#ffe65d';
+      saveSettings();
     });
     $('sound-button').addEventListener('click', () => {
       state.settings.sound = !state.settings.sound;
       sound.setEnabled(state.settings.sound);
       $('sound-toggle-state').textContent = state.settings.sound ? 'ON' : 'OFF';
       $('sound-toggle-state').style.color = state.settings.sound ? '#7eef6d' : '#ff8585';
+      saveSettings(); renderSettings();
     });
     $('craft-submit').addEventListener('click', () => {
       if (state.craft.selected.length !== 5) return;
@@ -4421,6 +4630,7 @@
         if (button.dataset.close === 'craft') closeCraft();
         if (button.dataset.close === 'squad') closeSquad();
         if (button.dataset.close === 'inventory') closeInventory();
+        if (button.dataset.close === 'settings') closeSettings();
       });
     });
     document.querySelectorAll('.modal').forEach(modal => {
@@ -4428,7 +4638,8 @@
         if (event.target !== modal) return;
         if (modal.id === 'craft-modal') closeCraft();
         else if (modal.id === 'inventory-modal') closeInventory();
-        else closeSquad();
+        else if (modal.id === 'squad-modal') closeSquad();
+        else if (modal.id === 'settings-modal') closeSettings();
       });
     });
   }

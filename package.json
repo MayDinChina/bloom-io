@@ -2,11 +2,12 @@
   "name": "bloom-io",
   "version": "1.0.0",
   "private": true,
-  "description": "A 2D top-down MMO flower arena: 351 petals, 182 mobs, 12 portal biomes, 72 AI bots and Super boss events on a giant 64000x64000 world.",
+  "description": "A 2D top-down MMO flower arena: 351 active petals, 383 mobs, 12 portal biomes, 120 AI bots and Super boss events on a giant 64000x64000 world.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

@@ -496,6 +496,7 @@ kbd {
 .hud-button:active { transform: translateY(2px); box-shadow: 0 1px 0 #0b120d; }
 .hud-button kbd { border-color: rgba(255,255,255,0.25); background: rgba(255,255,255,0.08); }
 .hud-button span { color: #ffe65d; }
+#settings-button { min-width: 42px; width: 42px; justify-content: center; padding: 5px 0; color: #ffe65d; font-size: 15px; line-height: 1; }
 
 .touch-controls-hint,
 .mobile-controls { display: none; }
@@ -697,6 +698,14 @@ kbd {
 .modal-eyebrow { font-size: 8px; font-weight: 900; letter-spacing: 1.8px; color: #6e7f70; }
 .modal-card h2 { margin: 2px 0 4px; font-family: var(--font-round); font-size: 31px; letter-spacing: -0.8px; color: #223b29; }
 .modal-copy { max-width: 610px; margin: 0 0 15px; font-size: 11px; line-height: 1.35; color: #59695c; }
+.settings-card { width: min(440px, 100%); }
+.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 12px 0; border-top: 1px solid rgba(20,32,24,0.12); }
+.settings-row > div { display: grid; gap: 3px; }
+.settings-row strong, .settings-volume span { font-size: 12px; color: #23392a; }
+.settings-row span { color: #667568; font-size: 10px; }
+.settings-volume { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; padding: 10px 0 14px; }
+.settings-volume input { grid-column: 1 / -1; width: 100%; accent-color: #3a8b48; }
+.settings-volume strong { font-size: 10px; color: #3a8b48; }
 .craft-layout { display: grid; grid-template-columns: minmax(280px, 0.95fr) minmax(310px, 1.25fr); gap: 22px; align-items: start; }
 .craft-left { padding: 13px; border: 2px dashed rgba(20,32,24,0.22); border-radius: 13px; background: rgba(255,255,255,0.25); }
 .craft-circle {
@@ -903,6 +912,19 @@ kbd {
   #mouse-button { display: none; }
   .hotbar-panel { bottom: calc(8px + env(safe-area-inset-bottom)); }
   #chat-panel { bottom: calc(10px + env(safe-area-inset-bottom)); }
+}
+
+/* Crisp, game-first panel language: flatter boards, square item slots and
+   obvious keyboard focus without changing the existing biome art palette. */
+.title-card { border-radius: 12px; box-shadow: 0 7px 0 rgba(5,12,8,0.5), 0 24px 48px rgba(0,0,0,0.3); }
+.title-card::after { border-radius: 6px; }
+.hud-panel { border-radius: 5px; background: rgba(15,27,18,0.96); box-shadow: 0 3px 0 rgba(7,12,8,0.75); }
+.modal-card { border-radius: 8px; background: #f3f0df; box-shadow: 0 6px 0 rgba(0,0,0,0.42), 0 18px 44px rgba(0,0,0,0.28); }
+.inv-cell { border-radius: 3px; box-shadow: none; }
+.hud-button, .mini-button, .big-button { border-radius: 4px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #42d9e8; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
 
 @media (max-width: 760px) and (max-height: 520px), (pointer: coarse) and (max-height: 520px) {

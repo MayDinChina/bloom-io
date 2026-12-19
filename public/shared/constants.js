@@ -156,6 +156,9 @@
     BOSS_INTERVAL: 45000,
     SUPER_INTERVAL: 95000,
     MAX_BOSSES: 6,
+    MAX_PROJECTILES: 900,
+    MAX_EFFECTS: 800,
+    MAX_PICKUPS: 8000,
     BOT_COUNT_PER_BIOME: 10
   });
 
@@ -166,6 +169,12 @@
   function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
   function lerp(a, b, t) { return a + (b - a) * t; }
   function distanceSq(ax, ay, bx, by) { const dx = ax - bx; const dy = ay - by; return dx * dx + dy * dy; }
+  function distanceSqToSegment(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay;
+    const lengthSq = dx * dx + dy * dy;
+    const t = lengthSq > 0 ? clamp(((px - ax) * dx + (py - ay) * dy) / lengthSq, 0, 1) : 0;
+    return distanceSq(px, py, ax + dx * t, ay + dy * t);
+  }
   function distance(ax, ay, bx, by) { return Math.sqrt(distanceSq(ax, ay, bx, by)); }
   function normalize(x, y) {
     const length = Math.hypot(x, y);
@@ -470,7 +479,7 @@
 
   // Bot home assignment: 10 bots per biome spread across its zones.
   const BOT_ZONE_CYCLE = Object.freeze(['starter', 'starter', 'starter', 'medium', 'medium', 'medium', 'mythic', 'mythic', 'ultra', 'special']);
-  const BOT_ZONE_LEVEL_BONUS = Object.freeze({ starter: 0, medium: 2, mythic: 4, ultra: 6, special: 5 });
+  const BOT_ZONE_LEVEL_BONUS = Object.freeze({ starter: 0, medium: 1, mythic: 2, ultra: 3, special: 2 });
   const BOT_ZONE_RARITY_BASE = Object.freeze({ starter: 0, medium: 3, mythic: 5, ultra: 6, special: 5 });
 
   function generatePortals() {
@@ -827,7 +836,10 @@
     { noun: 'Sunbell', category: 'support', shape: 'dahlia', description: 'A warm, sunlit bloom that restores a little health over time.', stats: { damage: 1, durability: 20, reload: 2, knockback: 1, radius: 13, regen: 2.5, healingMultiplier: 0.1 } }
   ];
 
-  const EXTRA_PETAL_PREFIXES = [
+  // Preserve the original biome-tint families for existing saves, but retire
+  // them from new discoveries and drops. Their IDs remain resolvable so no
+  // account loses a petal during the collection redesign.
+  const LEGACY_EXTRA_PETAL_PREFIXES = [
     { name: 'Ember', color: '#ff9d3d', accent: '#c92f1d', biome: 'volcano' },
     { name: 'Frost', color: '#bdefff', accent: '#4d88c7', biome: 'tundra' },
     { name: 'Void', color: '#5b3a99', accent: '#c76dff', biome: 'void' },
@@ -840,8 +852,8 @@
     { name: 'Grove', color: '#a8d86b', accent: '#4a7a2e', biome: 'meadow' }
   ];
 
-  const EXTRA_PETALS = Object.freeze(EXTRA_PETAL_ARCHETYPES.flatMap((archetype, archetypeIndex) =>
-    EXTRA_PETAL_PREFIXES.map((prefix, variantIndex) => {
+  const LEGACY_EXTRA_PETALS = Object.freeze(EXTRA_PETAL_ARCHETYPES.flatMap((archetype, archetypeIndex) =>
+    LEGACY_EXTRA_PETAL_PREFIXES.map((prefix, variantIndex) => {
       const growth = 1 + variantIndex * 0.06 + archetypeIndex * 0.012;
       const stats = {};
       for (const [key, value] of Object.entries(archetype.stats)) {
@@ -849,37 +861,81 @@
         else stats[key] = value;
       }
       if (archetype.noun === 'Nestegg' && variantIndex % 2 === 1) { stats.summon = 'tornado'; stats.summonDamage = 7; stats.summonHp = 48; }
-      if (stats.damage === 0 && (archetype.noun === 'Dashpetal')) stats.dashSpeed = 620 + variantIndex * 18;
+      if (stats.damage === 0 && archetype.noun === 'Dashpetal') stats.dashSpeed = 620 + variantIndex * 18;
       return {
         id: (prefix.name + archetype.noun).toLowerCase().replace(/[^a-z0-9]/g, ''),
         name: prefix.name + ' ' + archetype.noun,
         category: archetype.category,
         biome: prefix.biome,
-        description: prefix.name + ' variant. ' + archetype.description,
+        description: prefix.name + ' legacy variant. ' + archetype.description,
         stats,
+        visual: { shape: archetype.shape, color: prefix.color, accent: prefix.accent, size: 0.92 + (variantIndex % 4) * 0.06 },
+        legacy: true
+      };
+    })
+  ));
+
+  // Thirty established mechanic families are recombined with ten gameplay
+  // imprints. Each combination adds a combat/passive behavior and a matching
+  // vector motif; these are not palette-only biome copies.
+  const PETAL_IMPRINTS = Object.freeze([
+    { id: 'cinder', title: 'Cinderbound', biome: 'volcano', color: '#ff9d3d', accent: '#792d1b', motif: 'flame', description: 'ignites targets with lingering burn.' , stats: { burn: 4, burnDuration: 2.8 }, effects: [{ type: 'burn' }] },
+    { id: 'venom', title: 'Venommarked', biome: 'jungle', color: '#a4db58', accent: '#315b28', motif: 'venom', description: 'injects a stacking poison sting.', stats: { poison: 3.5, poisonDuration: 3 }, effects: [{ type: 'poison' }] },
+    { id: 'rime', title: 'Rimeforged', biome: 'tundra', color: '#bdefff', accent: '#3978a7', motif: 'rime', description: 'chills targets and slows their advance.', stats: { chill: 0.22, chillDuration: 2.6 }, effects: [{ type: 'chill' }] },
+    { id: 'sunder', title: 'Sundered', biome: 'desert', color: '#e8c879', accent: '#75502d', motif: 'sunder', description: 'splits armor with every clean strike.', stats: { armorPierce: 0.16, armorShred: 0.18, shredDuration: 2.7 }, effects: [{ type: 'shred' }] },
+    { id: 'siphon', title: 'Soul-sipping', biome: 'void', color: '#ae83e8', accent: '#39255b', motif: 'siphon', description: 'returns a fraction of its damage as health.', stats: { lifesteal: 0.11 }, effects: [{ type: 'lifesteal' }] },
+    { id: 'storm', title: 'Stormlinked', biome: 'ocean', color: '#75e9ef', accent: '#245b9a', motif: 'storm', description: 'arcs a short chain of electricity through nearby foes.', stats: { chainCount: 2, chainRange: 105, chainFalloff: 0.68 }, effects: [{ type: 'chain' }] },
+    { id: 'rupture', title: 'Rupturing', biome: 'nether', color: '#ff7955', accent: '#68201a', motif: 'rupture', description: 'bursts on impact for compact area damage.', stats: { explosionRadius: 42, explosionDamage: 7, imprintRupture: true }, effects: [{ type: 'rupture' }] },
+    { id: 'gravity', title: 'Gravitic', biome: 'void', color: '#7252a9', accent: '#d5a5ff', motif: 'gravity', description: 'briefly tugs nearby creatures toward its impact.', stats: { gravityRadius: 72, gravityForce: 115, gravityDuration: 0.85 }, effects: [{ type: 'gravity' }] },
+    { id: 'aegis', title: 'Aegis-bound', biome: 'crystal', color: '#a8ffe8', accent: '#327d77', motif: 'aegis', description: 'replenishes a small amount of your shield on contact.', stats: { shield: 7, shieldRecharge: 1.4, shieldOnHit: 2.2 }, effects: [{ type: 'aegis' }] },
+    { id: 'quickstep', title: 'Quickstep', biome: 'sky', color: '#fff0a1', accent: '#648ed3', motif: 'quickstep', description: 'adds a short directional surge after a successful hit.', stats: { moveSpeedBonus: 0.035, hitDash: 78 }, effects: [{ type: 'quickstep' }] }
+  ]);
+
+  const EXTRA_PETALS = Object.freeze(EXTRA_PETAL_ARCHETYPES.flatMap((archetype, archetypeIndex) =>
+    PETAL_IMPRINTS.map((imprint, imprintIndex) => {
+      const biome = BIOME_LIST[(archetypeIndex * 7 + imprintIndex * 5) % BIOME_LIST.length];
+      const stats = { ...archetype.stats };
+      if (stats.damage <= 0) stats.damage = 2;
+      const effectScale = 0.9 + (archetypeIndex % 5) * 0.05;
+      for (const [key, value] of Object.entries(imprint.stats)) {
+        const scaled = typeof value === 'number' ? Math.round(value * effectScale * 100) / 100 : value;
+        if (key === 'damage' || key === 'durability' || key === 'knockback') stats[key] = Math.round(((stats[key] || 0) + scaled) * 100) / 100;
+        else stats[key] = typeof scaled === 'number' && typeof stats[key] === 'number' ? stats[key] + scaled : scaled;
+      }
+      const ability = stats.projectileSpeed ? 'projectile' : stats.trapRadius ? 'trap' : stats.cloudRadius ? 'cloud' : null;
+      return {
+        id: 'sigil-' + imprint.id + '-' + archetype.noun.toLowerCase().replace(/[^a-z0-9]/g, ''),
+        name: imprint.title + ' ' + archetype.noun,
+        category: archetype.category,
+        biome: biome.id,
+        description: archetype.description + ' ' + imprint.description,
+        stats,
+        effects: imprint.effects,
+        ability,
         visual: {
           shape: archetype.shape,
-          color: prefix.color,
-          accent: prefix.accent,
-          size: 0.92 + (variantIndex % 4) * 0.06
+          color: imprint.color,
+          accent: imprint.accent,
+          motif: imprint.motif,
+          size: 0.94 + (archetypeIndex % 4) * 0.04 + (imprintIndex % 3) * 0.02
         }
       };
     })
   ));
 
   const ALL_PETALS = Object.freeze(PETALS.concat(EXTRA_PETALS));
-  const PETAL_BY_ID = Object.freeze(ALL_PETALS.reduce((out, petal) => { out[petal.id] = petal; return out; }, {}));
+  const ALL_PETAL_DEFS = Object.freeze(ALL_PETALS.concat(LEGACY_EXTRA_PETALS));
+  const PETAL_BY_ID = Object.freeze(ALL_PETAL_DEFS.reduce((out, petal) => { out[petal.id] = petal; return out; }, {}));
 
   // Values that grow with rarity in addition to raw damage and durability.
   const SUPPORT_SCALE_KEYS = Object.freeze(new Set([
     'heal', 'shield', 'regen', 'maxHp', 'thorns', 'explosionDamage', 'chainDamage',
-    'poison', 'burn', 'radiation', 'summonDamage', 'summonHp', 'beamDamage'
+    'poison', 'burn', 'chill', 'radiation', 'summonDamage', 'summonHp', 'beamDamage'
   ]));
 
-  // Slot-array caches keyed by numeric petal index (no string building per
-  // call — combat loops call this millions of times on a throttled CPU).
-  const petalIndexById = new Map(ALL_PETALS.map((petal, index) => [petal.id, index]));
-  const petalStatsSlots = ALL_PETALS.map(() => new Array(8).fill(null));
+  // Include retired IDs in the cache so old saved equipment remains functional.
+  const petalIndexById = new Map(ALL_PETAL_DEFS.map((petal, index) => [petal.id, index]));
+  const petalStatsSlots = ALL_PETAL_DEFS.map(() => new Array(8).fill(null));
 
   function computePetalStats(petal, rarityIndex) {
     const rarity = getRarity(rarityIndex);
@@ -898,6 +954,8 @@
       name: petal.name,
       category: petal.category,
       description: petal.description,
+      effects: petal.effects || [],
+      ability: petal.ability || null,
       rarityIndex,
       rarity,
       stats
@@ -1390,7 +1448,71 @@
     };
   }));
 
-  const ALL_PRIMARY_MOBS_FOR_EXPORT = Object.freeze(MOBS.concat(EXTRA_MOBS, ADDITIONAL_MOBS));
+  const FRONTIER_MOB_ARCHETYPES = Object.freeze([
+    { name: 'Glasswing Roc', behavior: 'wasp', shape: 'wasp', speed: 128, radius: 18 },
+    { name: 'Rootback Brute', behavior: 'goliath', shape: 'goliath', speed: 62, radius: 27 },
+    { name: 'Mire Lantern', behavior: 'firefly', shape: 'firefly', speed: 88, radius: 16 },
+    { name: 'Cinder Skater', behavior: 'charger', shape: 'scarab', speed: 112, radius: 17 },
+    { name: 'Thorn Dancer', behavior: 'mantis', shape: 'mantis', speed: 94, radius: 17 },
+    { name: 'Rift Weaver', behavior: 'spider', shape: 'spider', speed: 82, radius: 19 },
+    { name: 'Silt Glider', behavior: 'sandstorm', shape: 'tornado', speed: 76, radius: 20 },
+    { name: 'Moss Bell', behavior: 'plantShooter', shape: 'plant', speed: 44, radius: 22 },
+    { name: 'Prism Hopper', behavior: 'locust', shape: 'locust', speed: 122, radius: 15 },
+    { name: 'Tide Prowler', behavior: 'crab', shape: 'crab', speed: 92, radius: 19 },
+    { name: 'Hollow Moth', behavior: 'moth', shape: 'moth', speed: 105, radius: 17 },
+    { name: 'Ash Roller', behavior: 'tumbleweed', shape: 'tumbleweed', speed: 108, radius: 18 },
+    { name: 'Vault Scarab', behavior: 'scarab', shape: 'scarab', speed: 72, radius: 21 },
+    { name: 'Dew Stalker', behavior: 'rat', shape: 'rat', speed: 116, radius: 14 },
+    { name: 'Cloud Needle', behavior: 'neutralFlyer', shape: 'needle', speed: 98, radius: 15 },
+    { name: 'Gloom Leaper', behavior: 'spider', shape: 'spider', speed: 102, radius: 17 },
+    { name: 'Basalt Shambler', behavior: 'wander', shape: 'rock', speed: 48, radius: 24 },
+    { name: 'Reef Slicer', behavior: 'crab', shape: 'pincer', speed: 86, radius: 18 },
+    { name: 'Starroot Warden', behavior: 'plantShooter', shape: 'dahlia', speed: 52, radius: 23 },
+    { name: 'Frost Coil', behavior: 'centipedeFast', shape: 'centipede', speed: 90, radius: 17 }
+  ]);
+
+  const MOB_TACTICS = Object.freeze([
+    { id: 'swift', title: 'Fleet', marking: 'scout', speed: 1.28, damage: 0.9 },
+    { id: 'bastion', title: 'Bastion', marking: 'aegis', speed: 0.78, armor: 14, hp: 1.35 },
+    { id: 'venom', title: 'Venom', marking: 'venom', contact: { poisonDps: 2.8, duration: 2.2 } },
+    { id: 'ember', title: 'Cinder', marking: 'flame', contact: { burnDps: 2.6, duration: 2.1 } },
+    { id: 'mender', title: 'Mender', marking: 'mender', speed: 0.88, regen: 4 },
+    { id: 'volatile', title: 'Volatile', marking: 'rupture', explodeOnDeath: true, hp: 0.88 },
+    { id: 'splitter', title: 'Splinter', marking: 'split', splitOnDeath: true, hp: 0.82 },
+    { id: 'ranger', title: 'Needlecast', marking: 'ranged', rangedAttack: true, speed: 0.92 },
+    { id: 'caller', title: 'Caller', marking: 'summon', summoner: true, hp: 1.12 },
+    { id: 'phase', title: 'Phase', marking: 'phase', phaseStep: true, speed: 1.05 }
+  ]);
+
+  const FRONTIER_MOBS = Object.freeze(FRONTIER_MOB_ARCHETYPES.flatMap((archetype, archetypeIndex) =>
+    MOB_TACTICS.map((tactic, tacticIndex) => {
+      const biome = BIOME_LIST[(archetypeIndex * 7 + tacticIndex * 5) % BIOME_LIST.length];
+      const tier = 1 + ((archetypeIndex * 2 + tacticIndex) % 4);
+      const petalPool = ALL_PETALS.filter(petal => (petal.biome || 'garden') === biome.id);
+      const drops = [0, 1, 2].map(offset => petalPool[(archetypeIndex * 3 + tacticIndex + offset * 5) % petalPool.length].id);
+      const id = 'frontier-' + archetype.name.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + tactic.id;
+      return {
+        id, name: archetype.name + ' ' + tactic.title, biome: biome.id,
+        behavior: archetype.behavior, tier,
+        stats: {
+          hp: Math.round((28 + tier * 24 + biome.difficulty * 5 + (archetypeIndex % 4) * 5) * (tactic.hp || 1)),
+          damage: Math.max(3, Math.round((5 + tier * 2 + biome.difficulty * 0.55) * (tactic.damage || 1))),
+          speed: Math.max(28, Math.round(archetype.speed * (tactic.speed || 1))),
+          radius: archetype.radius + (tactic.id === 'bastion' ? 2 : 0),
+          xp: 8 + tier * 6 + biome.difficulty * 2,
+          armor: tier * 3 + biome.difficulty + (tactic.armor || 0),
+          regen: tactic.regen || 0
+        },
+        visual: { shape: archetype.shape, color: biome.color, accent: tactic.marking === 'flame' ? '#ffb03a' : biome.light, marking: tactic.marking, size: 0.9 + (archetypeIndex % 4) * 0.08 },
+        drops, boss: false, contactEffect: tactic.contact || null,
+        explodeOnDeath: !!tactic.explodeOnDeath, splitOnDeath: !!tactic.splitOnDeath,
+        rangedAttack: !!tactic.rangedAttack, summoner: !!tactic.summoner, phaseStep: !!tactic.phaseStep,
+        mender: tactic.id === 'mender', description: `${archetype.name}, a ${tactic.title.toLowerCase()} ${biome.name} hunter with a distinct attack role.`
+      };
+    })
+  ));
+
+  const ALL_PRIMARY_MOBS_FOR_EXPORT = Object.freeze(MOBS.concat(EXTRA_MOBS, ADDITIONAL_MOBS, FRONTIER_MOBS));
 
   // Complete supporting definitions used by splitting mobs and boss summons.
   // They live outside the 50-entry spawn roster but are fully implemented creatures.
@@ -1539,8 +1661,49 @@
     return 0;
   }
 
+  const PROGRESSION = Object.freeze({
+    MAX_LEVEL: 100,
+    SQUAD_LEVEL_RANGE: 5,
+    XP_SHARE_FRACTION: 0.10,
+    XP_SHARE_RANGE: 600,
+    XP_OVERLEVEL_GRACE: 5,
+    XP_OVERLEVEL_DECAY: 0.15,
+    XP_MAX_UNDERLEVEL_BONUS: 0.25
+  });
+
+  function petalStackKey(petalId, rarityIndex) {
+    return String(petalId || '') + '|' + clamp(Math.floor(Number(rarityIndex) || 0), 0, RARITIES.length - 1);
+  }
+
   function xpForLevel(level) {
-    return Math.floor(42 * Math.pow(1.32, Math.max(0, level - 1)));
+    const step = clamp(Math.floor(Number(level) || 1), 1, PROGRESSION.MAX_LEVEL) - 1;
+    // The added convex term slows the early/mid game without replacing the
+    // existing exponential endgame curve; existing saved levels are untouched.
+    return Math.floor(52 * Math.pow(1.32, step) + 12 * Math.pow(step, 1.7));
+  }
+
+  function isSquadLevelCompatible(levelA, levelB) {
+    return Math.abs((Number(levelA) || 1) - (Number(levelB) || 1)) <= PROGRESSION.SQUAD_LEVEL_RANGE;
+  }
+
+  function mobCombatLevel(def, biomeId, rarityIndex) {
+    const difficulty = (BIOMES[biomeId || (def && def.biome)] || BIOME_LIST[0]).difficulty || 0;
+    const tier = Math.max(1, Number(def && def.tier) || 1);
+    return clamp(1 + difficulty * 3 + tier * 2 + Math.max(0, Number(rarityIndex) || 0) * 4, 1, PROGRESSION.MAX_LEVEL);
+  }
+
+  function xpRewardMultiplier(playerLevel, combatLevel) {
+    const delta = (Number(playerLevel) || 1) - (Number(combatLevel) || 1);
+    if (delta <= 0) return Math.min(1 + Math.abs(delta) * 0.015, 1 + PROGRESSION.XP_MAX_UNDERLEVEL_BONUS);
+    const over = delta - PROGRESSION.XP_OVERLEVEL_GRACE;
+    return over <= 0 ? 1 : Math.max(0.05, Math.pow(1 - PROGRESSION.XP_OVERLEVEL_DECAY, over));
+  }
+
+  function contributionXp(baseXp, playerLevel, combatLevel, contribution, totalContribution) {
+    const total = Math.max(0, Number(totalContribution) || 0);
+    const personal = Math.max(0, Number(contribution) || 0);
+    const share = total > 0 ? clamp(personal / total, 0, 1) : 1;
+    return Math.max(0, Math.round(Math.max(0, Number(baseXp) || 0) * share * xpRewardMultiplier(playerLevel, combatLevel)));
   }
 
   function getUnlockedSlots(level) {
@@ -1721,11 +1884,12 @@
 
   return {
     WORLD, RARITIES, RARITY_INDEX, RARITY_SPAWN_WEIGHTS, BOSS_RARITY_WEIGHTS,
-    BIOMES, BIOME_LIST, PORTALS, PETALS: ALL_PETALS, EXTRA_PETALS, PETAL_BY_ID, MOBS: ALL_PRIMARY_MOBS_FOR_EXPORT, EXTRA_MOBS, MOB_BY_ID, SPAWNABLE_MOBS, BOSS_MOBS,
+    BIOMES, BIOME_LIST, PORTALS, PETALS: ALL_PETALS, EXTRA_PETALS, LEGACY_EXTRA_PETALS, PETAL_IMPRINTS, PETAL_BY_ID, MOBS: ALL_PRIMARY_MOBS_FOR_EXPORT, EXTRA_MOBS, FRONTIER_MOBS, MOB_TACTICS, MOB_BY_ID, SPAWNABLE_MOBS, BOSS_MOBS,
     PLAYER, SLOT_UNLOCK_LEVELS, CRAFTING, CHAT, VIEW, SPAWNING, SUPER_LOOT, CONTROLS,
     STATIC_WORLD_SEED,
-    clamp, lerp, distance, distanceSq, normalize, getBiomeAt, getBiomeInfo, getBiomeRarityRange, rollBiomeRarity,
-    getRarity, getPetalStats, getMobStats, rollRarity, xpForLevel, getUnlockedSlots,
+    clamp, lerp, distance, distanceSq, distanceSqToSegment, normalize, getBiomeAt, getBiomeInfo, getBiomeRarityRange, rollBiomeRarity,
+    getRarity, getPetalStats, getMobStats, rollRarity, petalStackKey, xpForLevel, isSquadLevelCompatible, mobCombatLevel, xpRewardMultiplier, contributionXp, getUnlockedSlots,
+    PROGRESSION,
     BIOME_TERRITORY_RADIUS, BIOME_MAP_PROFILES, ZONE_BAND_FRACTIONS, ZONE_BORDER_COLORS, ZONE_RARITY_WEIGHTS, ZONE_DENSITY_CAP,
     SPECIAL_ZONES, SPECIAL_BY_BIOME, SPECIAL_BY_ID, SPECIAL_EXCLUSIVE_MOB_IDS,
     getSpecialZoneAt, biomeZoneProgress, getZoneId, rollZoneRarity, zoneRarityRange, randomZonePoint, zoneMobPool, pickZoneMob,

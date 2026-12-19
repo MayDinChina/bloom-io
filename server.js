@@ -446,7 +446,7 @@ if (typeof accountSaveTimer.unref === 'function') accountSaveTimer.unref();
 function applySaveData(player, save) {
   if (!save || typeof save !== 'object') return;
   if (typeof save.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(save.color)) player.color = save.color.toLowerCase();
-  player.level = clamp(Math.round(save.level || 1), 1, 100);
+  player.level = clamp(Math.round(save.level || 1), 1, B.PROGRESSION.MAX_LEVEL);
   player.xp = Math.max(0, Math.round(save.xp || 0));
   player.totalXp = Math.max(0, Math.round(save.totalXp || 0));
   player.xpNext = B.xpForLevel(player.level);
@@ -491,8 +491,12 @@ let leaderboardAccumulator = 0;
 let botSquadAccumulator = 0;
 let bossList = [];
 let lastBossSpawn = 0;
-let alivePlayersCache = null;
-let aliveHumansCache = [];
+let alivePlayersCache = [];
+const aliveHumansCache = [];
+const botSpawnScratch = [];
+const projectileUpdateScratch = [];
+const effectUpdateScratch = [];
+const summonUpdateScratch = [];
 const perfTotals = { ticks: 0, players: 0, mobAI: 0, separate: 0, spawners: 0, collisions: 0, projectilesEffects: 0, snapshots: 0, total: 0 };
 
 function nextId(prefix) { return prefix + (nextEntity++); }
@@ -500,6 +504,19 @@ function randomRange(min, max) { return min + Math.random() * (max - min); }
 function pick(array) { return array[Math.floor(Math.random() * array.length)]; }
 function clamp(v, min, max) { return B.clamp(v, min, max); }
 function dist2(ax, ay, bx, by) { return B.distanceSq(ax, ay, bx, by); }
+function mobSweepHit(mob, x1, y1, x2, y2, radius) {
+  if (!mob.segments) return B.distanceSqToSegment(mob.x, mob.y, x1, y1, x2, y2) <= (radius + mob.radius) ** 2 ? 0 : -1;
+  const segmentRadius = mob.radius * 0.62;
+  const hitRadiusSq = (radius + segmentRadius) ** 2;
+  let bestIndex = -1;
+  let bestDistance = hitRadiusSq;
+  for (let i = 0; i < mob.segments.length; i++) {
+    const segment = mob.segments[i];
+    const distance = B.distanceSqToSegment(segment.x, segment.y, x1, y1, x2, y2);
+    if (distance <= bestDistance) { bestDistance = distance; bestIndex = i; }
+  }
+  return bestIndex;
+}
 
 for (const wall of worldStatics.walls) {
   wall.id = nextId('s');
@@ -824,6 +841,7 @@ function recalcPlayer(player) {
   const mods = {
     maxHpBonus: 0,
     moveSpeedPenalty: 0,
+    moveSpeedBonus: 0,
     armorPercent: 0,
     regen: 0,
     healingMultiplier: 1,
@@ -874,6 +892,7 @@ function recalcPlayer(player) {
         // Generic passive scaling for the 200 expansion petals (and any data-driven petal).
         if (s.maxHp) mods.maxHpBonus += s.maxHp;
         if (s.moveSpeedPenalty) mods.moveSpeedPenalty += s.moveSpeedPenalty;
+        if (s.moveSpeedBonus) mods.moveSpeedBonus += s.moveSpeedBonus;
         if (s.armor) mods.armorPercent += s.armor;
         if (s.regen) mods.regen += s.regen;
         if (s.healingMultiplier) mods.healingMultiplier += s.healingMultiplier;
@@ -907,10 +926,14 @@ function recalcPlayer(player) {
 function addXp(player, amount, options = {}) {
   if (!player.alive || amount <= 0) return;
   const value = Math.max(0, Math.round(amount));
-  player.xp += value;
   player.totalXp += value;
+  if (player.level >= B.PROGRESSION.MAX_LEVEL) {
+    player.xp = 0;
+    return;
+  }
+  player.xp += value;
   let leveled = false;
-  while (player.xp >= player.xpNext) {
+  while (player.level < B.PROGRESSION.MAX_LEVEL && player.xp >= player.xpNext) {
     player.xp -= player.xpNext;
     player.level++;
     player.xpNext = B.xpForLevel(player.level);
@@ -919,19 +942,21 @@ function addXp(player, amount, options = {}) {
     pushEvent('level', player.x, player.y, null, 'LEVEL ' + player.level, '#ffe65d');
     sendInventory(player);
   }
+  if (player.level >= B.PROGRESSION.MAX_LEVEL) player.xp = 0;
   if (leveled) {
     const socket = io.sockets.sockets.get(player.socketId);
     if (socket) socket.emit('levelUp', { level: player.level, unlocked: B.getUnlockedSlots(player.level) });
     recalcPlayer(player);
+    enforceSquadLevelRange(player);
   }
   if (!options.noShare && player.squadId) {
     const squad = squads.get(player.squadId);
     if (squad) {
-      for (const memberId of squad.members) {
+      for (const memberId of [...squad.members]) {
         const member = players.get(memberId);
-        if (!member || member === player || !member.alive) continue;
-        if (B.distance(member.x, member.y, player.x, player.y) <= B.PLAYER.XP_SHARE_RANGE) {
-          addXp(member, value * 0.5, { noShare: true });
+        if (!member || member === player || !member.alive || !B.isSquadLevelCompatible(player.level, member.level)) continue;
+        if (B.distance(member.x, member.y, player.x, player.y) <= B.PROGRESSION.XP_SHARE_RANGE) {
+          addXp(member, value * B.PROGRESSION.XP_SHARE_FRACTION, { noShare: true });
         }
       }
     }
@@ -953,6 +978,7 @@ function healPlayer(player, amount, source) {
 // ---------------------------------------------------------------------------
 
 function createMob(defId, x, y, rarityIndex, options = {}) {
+  if (mobs.size >= B.SPAWNING.MAX_MOBS) return null;
   const def = B.MOB_BY_ID[defId];
   if (!def) return null;
   const stats = B.getMobStats(defId, rarityIndex);
@@ -1007,7 +1033,8 @@ function createMob(defId, x, y, rarityIndex, options = {}) {
     closed: false,
     latchedPlayer: null,
     spawnCooldown: 0,
-    hiddenTriggered: false
+    hiddenTriggered: false,
+    traitSuppressed: !!options.noTraits
   };
   if (def.segmented && !options.noSegments) {
     const count = def.segmentCount || 7;
@@ -1166,7 +1193,7 @@ function distributeBossLoot(mob) {
   if (!mob.boss || mob.rarityIndex < 6) return;
   const threshold = (mob.initialMaxHp || mob.maxHp) * B.SUPER_LOOT.CONTRIBUTION_SHARE;
   const dropPool = (mob.def.drops || []).filter(id => B.PETAL_BY_ID[id]);
-  const anyBiomePool = Object.values(B.PETAL_BY_ID);
+  const anyBiomePool = B.PETALS;
   for (const [playerId, damage] of Object.entries(mob.damageBy || {})) {
     if (damage < threshold) continue;
     const player = players.get(playerId);
@@ -1235,11 +1262,26 @@ function findHitSegment(mob, x, y, radius) {
   return best;
 }
 
+function damageMobInRadius(mob, x, y, radius, amount, source, options = {}) {
+  if (!mob || mob.dead) return false;
+  if (mob.segments) {
+    const segmentIndex = findHitSegment(mob, x, y, radius);
+    if (segmentIndex < 0) return false;
+    const segment = mob.segments[segmentIndex];
+    damageMob(mob, amount, source, { ...options, hitX: segment.x, hitY: segment.y, segmentIndex });
+    return true;
+  }
+  if (dist2(x, y, mob.x, mob.y) > (radius + mob.radius) ** 2) return false;
+  damageMob(mob, amount, source, { ...options, hitX: mob.x, hitY: mob.y });
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Loot
 // ---------------------------------------------------------------------------
 
 function spawnPickup(type, x, y, data) {
+  if (pickups.size >= B.SPAWNING.MAX_PICKUPS) return null;
   const owner = data.ownerId ? players.get(data.ownerId) : null;
   const pickup = {
     id: nextId('k'),
@@ -1304,7 +1346,7 @@ function spawnLoot(mob, killer) {
     if (fallback) eligible = [fallback];
   }
   let drops = (mob.def.drops || []).filter(id => B.PETAL_BY_ID[id]);
-  if (!drops.length) drops = Object.values(B.PETAL_BY_ID).filter(p => p.biome === mob.def.biome).map(p => p.id);
+  if (!drops.length) drops = B.PETALS.filter(p => p.biome === mob.def.biome).map(p => p.id);
   if (!drops.length) drops = Object.keys(B.PETAL_BY_ID);
   // Every biome also drops its own petal family, so travelling the world fills
   // your backpack with that biome's petals - not just the Garden set.
@@ -1316,13 +1358,24 @@ function spawnLoot(mob, killer) {
   const deathSpecial = deathZoneId === 'special' ? B.getSpecialZoneAt(mob.x, mob.y) : null;
   const biomeRange = B.zoneRarityRange(deathZoneId, deathSpecial ? deathSpecial.id : null);
   const xpValue = Math.max(1, Math.round(mob.xp));
-  const gemCount = isBoss ? 8 : rarity >= 4 ? 3 : rarity >= 2 ? 2 : 1;
+  const totalContribution = Object.values(mob.damageBy || {}).reduce((sum, damage) => sum + Math.max(0, damage), 0);
+  const combatLevel = B.mobCombatLevel(mob.def, mob.biome, mob.rarityIndex);
+  const baseGemCount = isBoss ? 8 : rarity >= 4 ? 3 : rarity >= 2 ? 2 : 1;
   const baseCount = isBoss ? Math.min(4, 2 + Math.floor(rarity / 3)) : 1;
   for (const looter of eligible) {
     const lootData = { ownerId: looter.id, squadId: looter.squadId };
     const luck = looter.mods ? looter.mods.luck : 0;
+    const contribution = Math.max(0, (mob.damageBy || {})[looter.id] || 0);
+    const shareDamage = totalContribution > 0 ? contribution : 1;
+    const shareTotal = totalContribution > 0 ? totalContribution : eligible.length;
+    const personalXp = Math.max(1, B.contributionXp(xpValue, looter.level, combatLevel, shareDamage, shareTotal));
+    const gemCount = Math.max(1, Math.min(baseGemCount, personalXp));
+    const xpPerGem = Math.floor(personalXp / gemCount);
+    const extraXpGems = personalXp % gemCount;
     for (let i = 0; i < gemCount; i++) {
-      spawnPickup('xp', mob.x + randomRange(-22, 22), mob.y + randomRange(-22, 22), { ...lootData, value: Math.max(1, Math.round(xpValue / gemCount)) });
+      spawnPickup('xp', mob.x + randomRange(-22, 22), mob.y + randomRange(-22, 22), {
+        ...lootData, value: xpPerGem + (i < extraXpGems ? 1 : 0)
+      });
     }
     const count = baseCount + (Math.random() < 0.22 + luck * 0.5 ? 1 : 0) + (isBoss && rarity >= 6 ? 1 : 0);
     for (let i = 0; i < count; i++) {
@@ -1532,6 +1585,9 @@ function killMob(mob, killer, options = {}) {
       spawnMob(def.spawnOnDeath, mob.x + randomRange(-35, 35), mob.y + randomRange(-35, 35), Math.max(0, mob.rarityIndex - 1));
     }
   }
+  if (def.splitOnDeath && !mob.traitSuppressed) {
+    for (let i = 0; i < 2; i++) spawnMob(mob.defId, mob.x + randomRange(-34, 34), mob.y + randomRange(-34, 34), Math.max(0, mob.rarityIndex - 1), { noTraits: true });
+  }
   if (def.splits) {
     const child = mob.defId === 'toxicSlime' ? 'slimeMedium' : mob.defId === 'slimeMedium' ? 'slimeMini' : null;
     if (child) {
@@ -1603,12 +1659,15 @@ function updateMobStatuses(mob, dt) {
 // ---------------------------------------------------------------------------
 
 function createProjectile(options) {
+  if (projectiles.size >= B.SPAWNING.MAX_PROJECTILES) return null;
   const projectile = {
     id: nextId('r'),
     ownerType: options.ownerType || 'mob',
     ownerId: options.ownerId || null,
     squadId: options.squadId || null,
     petalId: options.petalId || null,
+    petalStats: options.petalStats || null,
+    isProjectile: true,
     x: options.x,
     y: options.y,
     vx: options.vx,
@@ -1626,10 +1685,24 @@ function createProjectile(options) {
     originY: options.originY === undefined ? options.y : options.originY,
     explosionRadius: options.explosionRadius || 0,
     explosionDamage: options.explosionDamage || 0,
-    chainCount: options.chainCount || 0,
     regenReduction: options.regenReduction || 0,
     burn: options.burn || 0,
+    burnDuration: options.burnDuration || 3,
     poison: options.poison || 0,
+    poisonDuration: options.poisonDuration || 3,
+    chill: options.chill || 0,
+    chillDuration: options.chillDuration || 3,
+    armorShred: options.armorShred || 0,
+    shredDuration: options.shredDuration || 4,
+    lifesteal: options.lifesteal || 0,
+    chainCount: options.chainCount || 0,
+    chainRange: options.chainRange || 150,
+    chainFalloff: options.chainFalloff || 0.72,
+    gravityForce: options.gravityForce || 0,
+    gravityRadius: options.gravityRadius || 100,
+    gravityDuration: options.gravityDuration || 1.6,
+    shieldOnHit: options.shieldOnHit || 0,
+    hitDash: options.hitDash || 0,
     type: options.type || 'generic',
     noWall: options.noWall || false,
     summonSource: options.summonSource || null
@@ -1639,6 +1712,7 @@ function createProjectile(options) {
 }
 
 function createEffect(options) {
+  if (effects.size >= B.SPAWNING.MAX_EFFECTS) return null;
   const effect = {
     id: nextId('e'),
     type: options.type,
@@ -1879,14 +1953,21 @@ function explodeArea(player, x, y, radius, damage, color) {
   const candidates = dynamicGrid.queryCircle(x, y, radius + 60);
   for (const entity of candidates) {
     if (entity._netType !== 'mob' || entity.dead) continue;
-    if (dist2(x, y, entity.x, entity.y) > (radius + entity.radius) ** 2) continue;
-    damageMob(entity, damage, player, { hitX: entity.x, hitY: entity.y, trueDamage: true });
+    if (entity.segments) {
+      const segmentIndex = findHitSegment(entity, x, y, radius);
+      if (segmentIndex < 0) continue;
+      const segment = entity.segments[segmentIndex];
+      damageMob(entity, damage, player, { hitX: segment.x, hitY: segment.y, segmentIndex, trueDamage: true });
+    } else {
+      if (dist2(x, y, entity.x, entity.y) > (radius + entity.radius) ** 2) continue;
+      damageMob(entity, damage, player, { hitX: entity.x, hitY: entity.y, trueDamage: true });
+    }
   }
   pushEvent('explosion', x, y, null, '', color || '#ff8a36');
 }
 
-function chainLightning(player, x, y, count, range, damage, falloff) {
-  const hit = new Set();
+function chainLightning(player, x, y, count, range, damage, falloff, firstHitId) {
+  const hit = new Set(firstHitId ? [firstHitId] : []);
   let currentX = x;
   let currentY = y;
   let currentDamage = damage;
@@ -1957,7 +2038,7 @@ function applyPetalHitEffects(player, petal, data, mob, hitX, hitY) {
   if (s.slow && petal.petalId !== 'pincer') applyStatusToMob(mob, 'slow', s.slow, s.slowDuration || 2);
   if (s.armorShred && petal.petalId !== 'bur') applyStatusToMob(mob, 'shred', s.armorShred, s.shredDuration || 4);
   if (s.lifesteal && petal.petalId !== 'fang') healPlayer(player, (s.damage || 0) * s.lifesteal, 'generic');
-  if (s.chainCount && petal.petalId !== 'lightning') chainLightning(player, hitX, hitY, s.chainCount, s.chainRange || 150, (s.damage || 8) * 0.7, s.chainFalloff || 0.72);
+  if (s.chainCount && petal.petalId !== 'lightning') chainLightning(player, hitX, hitY, s.chainCount, s.chainRange || 150, (s.damage || 8) * 0.7, s.chainFalloff || 0.72, mob.id);
   if (s.gravityForce && petal.petalId !== 'void') {
     createEffect({
       type: 'gravityWell', ownerType: 'player', ownerId: player.id, squadId: player.squadId,
@@ -1972,6 +2053,15 @@ function applyPetalHitEffects(player, petal, data, mob, hitX, hitY) {
       damage: s.damage || 6, interval: 0.15, color: '#e49cf5', data: { knockback: s.shockKnockback || 40 }
     });
   }
+  if (s.imprintRupture) explodeArea(player, hitX, hitY, s.explosionRadius || 42, s.explosionDamage || 7, B.PETAL_BY_ID[petal.petalId].visual.color);
+  if (s.shieldOnHit && player.mods.shieldMax > 0) player.shield = Math.min(player.mods.shieldMax, player.shield + s.shieldOnHit);
+  if (s.hitDash && worldTime - (petal.lastImprintDashAt || -99) > 1.4) {
+    petal.lastImprintDashAt = worldTime;
+    const angle = Math.hypot(player.vx, player.vy) > 8 ? Math.atan2(player.vy, player.vx) : player.aimAngle;
+    player.vx += Math.cos(angle) * s.hitDash;
+    player.vy += Math.sin(angle) * s.hitDash;
+    pushEvent('dash', player.x, player.y, null, '', B.PETAL_BY_ID[petal.petalId].visual.color);
+  }
 }
 
 function firePetalAbility(player, petal, data) {
@@ -1981,12 +2071,33 @@ function firePetalAbility(player, petal, data) {
   const targetAngle = target ? Math.atan2(target.y - player.y, target.x - player.x) : aim;
   const originalRanged = ['pea', 'pollen', 'dandelion', 'missile', 'web', 'wing', 'laser'];
   if (!originalRanged.includes(petal.petalId)) {
+    if (s.shockRadius) {
+      const x = target ? target.x : player.x + Math.cos(targetAngle) * 90;
+      const y = target ? target.y : player.y + Math.sin(targetAngle) * 90;
+      createEffect({
+        type: 'shockwave', ownerType: 'player', ownerId: player.id, squadId: player.squadId,
+        x, y, radius: 8, maxRadius: s.shockRadius, life: 0.45, interval: 0.15,
+        damage: s.damage || 6, color: '#b8eaff', data: { knockback: s.shockKnockback || 40 }
+      });
+      return true;
+    }
+    if (s.gravityForce) {
+      const x = target ? target.x : player.x + Math.cos(targetAngle) * 90;
+      const y = target ? target.y : player.y + Math.sin(targetAngle) * 90;
+      createEffect({
+        type: 'gravityWell', ownerType: 'player', ownerId: player.id, squadId: player.squadId,
+        x, y, radius: s.gravityRadius || 80, maxRadius: s.gravityRadius || 80,
+        life: s.gravityDuration || 1, interval: 0.1, color: '#c76dff', data: { force: s.gravityForce }
+      });
+      return true;
+    }
     if (s.trapRadius) {
       createEffect({
         type: 'webTrap', ownerType: 'player', ownerId: player.id, squadId: player.squadId,
         x: player.x + Math.cos(targetAngle) * 90, y: player.y + Math.sin(targetAngle) * 90,
         radius: s.trapRadius, maxRadius: s.trapRadius, life: s.trapLife || 6,
-        interval: 0.25, damage: 0, color: '#e9eef0', data: { slow: s.trapSlow || 0.62 }
+        interval: 0.4, damage: s.damage * 0.18, color: '#e9eef0',
+        data: { slow: s.trapSlow || 0.62, petalId: petal.petalId, petalStats: s }
       });
       return true;
     }
@@ -1996,7 +2107,8 @@ function firePetalAbility(player, petal, data) {
         type: 'pollenCloud', ownerType: 'player', ownerId: player.id, squadId: player.squadId,
         x: player.x - Math.cos(behindAngle) * 34, y: player.y - Math.sin(behindAngle) * 34,
         radius: s.cloudRadius, maxRadius: s.cloudRadius, life: s.cloudLife || 4,
-        interval: s.cloudInterval || 0.3, damage: s.damage, color: '#f6df69'
+        interval: s.cloudInterval || 0.3, damage: s.damage, color: '#f6df69',
+        data: { petalId: petal.petalId, petalStats: s }
       });
       return true;
     }
@@ -2006,13 +2118,18 @@ function firePetalAbility(player, petal, data) {
         const spread = count > 1 ? (i - (count - 1) / 2) * 0.24 : 0;
         const angle = targetAngle + spread;
         createProjectile({
-          ownerType: 'player', ownerId: player.id, squadId: player.squadId, petalId: petal.petalId,
+          ownerType: 'player', ownerId: player.id, squadId: player.squadId, petalId: petal.petalId, petalStats: s,
           x: player.x, y: player.y,
           vx: Math.cos(angle) * s.projectileSpeed, vy: Math.sin(angle) * s.projectileSpeed,
           radius: (data.stats.radius || 12) * 0.62, damage: s.damage,
           life: s.projectileLife || 1.2, color: '#ffe65d',
           pierce: s.pierce || 0, explosionRadius: s.explosionRadius || 0,
-          explosionDamage: s.explosionDamage || 0, poison: s.poison || 0, burn: s.burn || 0
+          explosionDamage: s.explosionDamage || 0, poison: s.poison || 0, poisonDuration: s.poisonDuration,
+          burn: s.burn || 0, burnDuration: s.burnDuration, chill: s.chill || 0, chillDuration: s.chillDuration,
+          armorShred: s.armorShred || 0, shredDuration: s.shredDuration, lifesteal: s.lifesteal || 0,
+          chainCount: s.chainCount || 0, chainRange: s.chainRange, chainFalloff: s.chainFalloff,
+          gravityForce: s.gravityForce || 0, gravityRadius: s.gravityRadius, gravityDuration: s.gravityDuration,
+          shieldOnHit: s.shieldOnHit || 0, hitDash: s.hitDash || 0
         });
       }
       return true;
@@ -2227,7 +2344,7 @@ function updatePlayerPetals(player, dt) {
             if (entity._netType === 'mob' && !entity.dead) applyStatusToMob(entity, 'slow', s.mobSlow, 0.4);
           }
         }
-        if (player.attack && petal.abilityTimer <= 0 && (s.projectileSpeed || s.trapRadius || s.cloudRadius)) {
+        if (player.attack && petal.abilityTimer <= 0 && (s.projectileSpeed || s.trapRadius || s.cloudRadius || s.shockRadius || s.gravityForce)) {
           if (firePetalAbility(player, petal, data)) petal.abilityTimer = Math.max(0.35, (s.reload || 1) * 0.55);
         }
         break;
@@ -2282,7 +2399,7 @@ function updatePlayer(player, dt) {
     player._terrainCache = terrain;
     player._terrainAtTime = worldTime;
   }
-  const speed = B.PLAYER.BASE_SPEED * terrain.speedFactor * (1 - (player.mods.moveSpeedPenalty || 0)) * (player.stunUntil > worldTime ? 0.45 : 1);
+  const speed = B.PLAYER.BASE_SPEED * terrain.speedFactor * (1 + (player.mods.moveSpeedBonus || 0)) * (1 - (player.mods.moveSpeedPenalty || 0)) * (player.stunUntil > worldTime ? 0.45 : 1);
   const targetX = magic > 0.01 ? (input.moveX / Math.max(1, magic)) * speed : 0;
   const targetY = magic > 0.01 ? (input.moveY / Math.max(1, magic)) * speed : 0;
   const accel = B.PLAYER.ACCELERATION;
@@ -2762,6 +2879,48 @@ function updateMobAI(mob, dt) {
       break;
   }
 
+  if (!mob.traitSuppressed && validTarget && mob.def.rangedAttack && mob.abilityTimer <= 0) {
+    mob.abilityTimer = 2.8 + (mob.tier || 1) * 0.18;
+    const angle = Math.atan2(validTarget.y - mob.y, validTarget.x - mob.x);
+    createProjectile({
+      ownerType: 'mob', ownerId: mob.id, x: mob.x, y: mob.y,
+      vx: Math.cos(angle) * 390, vy: Math.sin(angle) * 390,
+      radius: 8, damage: mob.damage * 0.52, life: 1.5, color: mob.def.visual.accent || '#e6f4ff',
+      poison: mob.def.contactEffect && mob.def.contactEffect.poisonDps ? mob.damage * 0.08 : 0,
+      burn: mob.def.contactEffect && mob.def.contactEffect.burnDps ? mob.damage * 0.08 : 0
+    });
+  }
+  if (!mob.traitSuppressed && validTarget && mob.def.summoner && mob.summonTimer <= 0) {
+    mob.summonTimer = 10;
+    const picked = B.pickZoneMob(mob.x, mob.y, Math.random);
+    const add = picked && B.MOB_BY_ID[picked.defId];
+    if (add && !add.boss && add.id !== mob.defId) {
+      spawnMob(add.id, mob.x + randomRange(-42, 42), mob.y + randomRange(-42, 42), Math.max(0, Math.min(mob.rarityIndex - 1, picked.rarityIndex)));
+      pushEvent('summon', mob.x, mob.y, null, 'CALLER SUMMONS', mob.def.visual.accent || '#8fffe2');
+    }
+  }
+  if (!mob.traitSuppressed && validTarget && mob.def.phaseStep && mob.abilityTimer <= 0 && B.distance(mob.x, mob.y, validTarget.x, validTarget.y) < 720) {
+    mob.abilityTimer = 8;
+    const angle = Math.atan2(mob.y - validTarget.y, mob.x - validTarget.x) + randomRange(-0.9, 0.9);
+    const x = clamp(validTarget.x + Math.cos(angle) * randomRange(260, 360), 120, B.WORLD.SIZE - 120);
+    const y = clamp(validTarget.y + Math.sin(angle) * randomRange(260, 360), 120, B.WORLD.SIZE - 120);
+    if (B.getBiomeAt(x, y) === mob.biome) {
+      mob.x = x; mob.y = y; mob.vx = 0; mob.vy = 0;
+      resolveStaticCollisions(mob, mob.radius * 0.55);
+      pushEvent('dash', x, y, null, 'PHASE STEP', mob.def.visual.accent || '#c76dff');
+    }
+  }
+  if (!mob.traitSuppressed && mob.def.mender && mob.abilityTimer <= 0) {
+    mob.abilityTimer = 4.5;
+    for (const entity of dynamicGrid.queryCircle(mob.x, mob.y, 240)) {
+      if (entity._netType !== 'mob' || entity === mob || entity.dead || entity.hp >= entity.maxHp) continue;
+      if (entity.biome !== mob.biome) continue;
+      const heal = Math.min(entity.maxHp - entity.hp, Math.max(1, entity.maxHp * 0.075));
+      entity.hp += heal;
+      pushEvent('heal', entity.x, entity.y, heal, '', mob.def.visual.accent || '#7eef6d');
+    }
+  }
+
   // A few aggressive behaviours support multi-hit contact on their own timer.
   if (mob.defId === 'vineWhip') mob.angle = mob.armAngle || 0;
   if (mob.defId === 'sandstorm' && mob.contactTimer <= 0) mob.contactTimer = 0.22;
@@ -2781,7 +2940,10 @@ function rebuildDynamicGrid() {
   }
   for (const mob of mobs.values()) {
     mob._netType = 'mob';
-    dynamicGrid.insert(mob, mob.x, mob.y, mob.radius);
+    if (mob.segments && mob.segments.length) {
+      const segmentRadius = mob.radius * 0.62;
+      for (const segment of mob.segments) dynamicGrid.insert(mob, segment.x, segment.y, segmentRadius);
+    } else dynamicGrid.insert(mob, mob.x, mob.y, mob.radius);
   }
   for (const projectile of projectiles.values()) {
     projectile._netType = 'projectile';
@@ -2912,6 +3074,16 @@ function handleMobPlayerCollisions() {
           player.vy += Math.sin(angle) * 380;
         }
         if (mob.defId === 'vineWhip') player.poisonDps = Math.max(player.poisonDps, 2);
+        const contactEffect = mob.def.contactEffect;
+        if (contactEffect && contactEffect.poisonDps) {
+          player.poisonUntil = Math.max(player.poisonUntil, worldTime + contactEffect.duration);
+          player.poisonDps = Math.max(player.poisonDps, contactEffect.poisonDps);
+        }
+        if (contactEffect && contactEffect.burnDps) {
+          player.burnUntil = Math.max(player.burnUntil, worldTime + contactEffect.duration);
+          player.burnDps = Math.max(player.burnDps, contactEffect.burnDps);
+        }
+        if (contactEffect && contactEffect.leech) mob.hp = Math.min(mob.maxHp, mob.hp + dealt * contactEffect.leech);
         pushEvent('knockback', contactX, contactY, null, '', '#ffcf70');
       }
       if (player.hp <= 0) break;
@@ -2981,7 +3153,12 @@ function handlePetalPetalCollisions() {
 // ---------------------------------------------------------------------------
 
 function updateProjectiles(dt) {
-  for (const projectile of [...projectiles.values()]) {
+  const processing = projectileUpdateScratch;
+  processing.length = 0;
+  for (const projectile of projectiles.values()) processing.push(projectile);
+  for (const projectile of processing) {
+    const previousX = projectile.x;
+    const previousY = projectile.y;
     projectile.life -= dt;
     if (projectile.life <= 0) { projectiles.delete(projectile.id); continue; }
     if (projectile.boomerang) {
@@ -3014,13 +3191,18 @@ function updateProjectiles(dt) {
     }
     if (projectile.ownerType === 'player') {
       let hitSomething = false;
-      for (const mob of dynamicGrid.queryCircleRaw(projectile.x, projectile.y, projectile.radius + 100)) {
+      const sweepRadius = projectile.radius + 100;
+      const minX = Math.min(previousX, projectile.x) - sweepRadius;
+      const minY = Math.min(previousY, projectile.y) - sweepRadius;
+      const candidates = dynamicGrid.queryRect(minX, minY,
+        Math.abs(projectile.x - previousX) + sweepRadius * 2,
+        Math.abs(projectile.y - previousY) + sweepRadius * 2);
+      for (const mob of candidates) {
         if (mob._netType !== 'mob' || mob.dead || projectile.hitIds.has(mob.id)) continue;
-        const segIndex = mob.segments ? findHitSegment(mob, projectile.x, projectile.y, projectile.radius) : 0;
-        const tx = mob.segments && segIndex >= 0 ? mob.segments[segIndex].x : mob.x;
-        const ty = mob.segments && segIndex >= 0 ? mob.segments[segIndex].y : mob.y;
-        const tr = mob.segments ? mob.radius * 0.62 : mob.radius;
-        if (dist2(projectile.x, projectile.y, tx, ty) > (projectile.radius + tr) ** 2) continue;
+        const segIndex = mobSweepHit(mob, previousX, previousY, projectile.x, projectile.y, projectile.radius);
+        if (segIndex < 0) continue;
+        const tx = mob.segments ? mob.segments[segIndex].x : mob.x;
+        const ty = mob.segments ? mob.segments[segIndex].y : mob.y;
         if (mob.defId === 'scarab') {
           const incoming = Math.atan2(-projectile.vy, -projectile.vx);
           const toProjectile = Math.atan2(projectile.y - mob.y, projectile.x - mob.x);
@@ -3040,22 +3222,48 @@ function updateProjectiles(dt) {
           hitX: tx, hitY: ty, segmentIndex: mob.segments ? segIndex : undefined, projectile: true
         });
         if (projectile.regenReduction) mob.regenReductionUntil = worldTime + 3;
-        if (projectile.poison) applyStatusToMob(mob, 'poison', projectile.poison, 3);
-        if (projectile.burn) applyStatusToMob(mob, 'burn', projectile.burn, 3);
+        const owner = players.get(projectile.ownerId);
+        if (projectile.petalStats && owner) {
+          applyPetalHitEffects(owner, projectile, { stats: projectile.petalStats }, mob, tx, ty);
+        } else {
+          if (projectile.poison) applyStatusToMob(mob, 'poison', projectile.poison, projectile.poisonDuration);
+          if (projectile.burn) applyStatusToMob(mob, 'burn', projectile.burn, projectile.burnDuration);
+          if (projectile.chill) applyStatusToMob(mob, 'chill', projectile.chill, projectile.chillDuration);
+          if (projectile.armorShred) applyStatusToMob(mob, 'shred', projectile.armorShred, projectile.shredDuration);
+          if (projectile.lifesteal && owner) healPlayer(owner, projectile.damage * projectile.lifesteal, 'projectile-siphon');
+          if (projectile.chainCount && owner) chainLightning(owner, tx, ty, projectile.chainCount, projectile.chainRange, projectile.damage * 0.65, projectile.chainFalloff, mob.id);
+          if (projectile.gravityForce && owner) createEffect({
+            type: 'gravityWell', ownerType: 'player', ownerId: owner.id, squadId: owner.squadId,
+            x: tx, y: ty, radius: projectile.gravityRadius, maxRadius: projectile.gravityRadius,
+            life: projectile.gravityDuration, interval: 0.1, color: '#c76dff', data: { force: projectile.gravityForce }
+          });
+          if (projectile.shieldOnHit && owner && owner.mods.shieldMax) owner.shield = Math.min(owner.mods.shieldMax, owner.shield + projectile.shieldOnHit);
+          if (projectile.hitDash && owner && worldTime - (owner._lastProjectileDashAt || -99) > 1.4) {
+            owner._lastProjectileDashAt = worldTime;
+            owner.vx += Math.cos(owner.aimAngle) * projectile.hitDash;
+            owner.vy += Math.sin(owner.aimAngle) * projectile.hitDash;
+          }
+        }
         if (projectile.explosionRadius) explodeProjectile(projectile);
         hitSomething = true;
         if (projectile.pierce > 0) { projectile.pierce--; } else { projectiles.delete(projectile.id); break; }
       }
       if (!projectiles.has(projectile.id)) continue;
       if (!hitSomething) {
-        for (const other of dynamicGrid.queryCircle(projectile.x, projectile.y, projectile.radius + 80)) {
+        const playerSweepRadius = projectile.radius + B.PLAYER.RADIUS;
+        const minPlayerX = Math.min(previousX, projectile.x) - playerSweepRadius;
+        const minPlayerY = Math.min(previousY, projectile.y) - playerSweepRadius;
+        const playerCandidates = dynamicGrid.queryRect(minPlayerX, minPlayerY,
+          Math.abs(projectile.x - previousX) + playerSweepRadius * 2,
+          Math.abs(projectile.y - previousY) + playerSweepRadius * 2);
+        for (const other of playerCandidates) {
           if (other._netType !== 'player' || other.id === projectile.ownerId || !other.alive) continue;
           if (other.isBot) continue;
           const owner = players.get(projectile.ownerId);
           if (!owner || owner.isBot) continue;
           if (projectile.squadId && other.squadId === projectile.squadId) continue;
           if (!B.BIOMES[B.getBiomeAt(other.x, other.y)].pvp) continue;
-          if (dist2(projectile.x, projectile.y, other.x, other.y) > (projectile.radius + B.PLAYER.RADIUS) ** 2) continue;
+          if (B.distanceSqToSegment(other.x, other.y, previousX, previousY, projectile.x, projectile.y) > playerSweepRadius ** 2) continue;
           damagePlayer(other, projectile.damage * 0.6, { type: 'player', entity: owner, name: owner ? owner.name : 'Unknown' }, { type: 'pvp' });
           projectiles.delete(projectile.id);
           break;
@@ -3106,14 +3314,25 @@ function explodeProjectile(projectile) {
     interval: 999, color: '#ff8a36', data: { visualOnly: true }
   });
   for (const mob of dynamicGrid.queryCircle(projectile.x, projectile.y, projectile.explosionRadius + 40)) {
-    if (mob._netType === 'mob' && !mob.dead && dist2(projectile.x, projectile.y, mob.x, mob.y) < (projectile.explosionRadius + mob.radius) ** 2) {
+    if (mob._netType !== 'mob' || mob.dead) continue;
+    if (mob.segments) {
+      const segmentIndex = findHitSegment(mob, projectile.x, projectile.y, projectile.explosionRadius);
+      if (segmentIndex < 0) continue;
+      const segment = mob.segments[segmentIndex];
+      damageMob(mob, projectile.explosionDamage, owner, {
+        hitX: segment.x, hitY: segment.y, segmentIndex, trueDamage: true
+      });
+    } else if (dist2(projectile.x, projectile.y, mob.x, mob.y) < (projectile.explosionRadius + mob.radius) ** 2) {
       damageMob(mob, projectile.explosionDamage, owner, { hitX: mob.x, hitY: mob.y, trueDamage: true });
     }
   }
 }
 
 function updateEffects(dt) {
-  for (const effect of [...effects.values()]) {
+  const processing = effectUpdateScratch;
+  processing.length = 0;
+  for (const effect of effects.values()) processing.push(effect);
+  for (const effect of processing) {
     effect.life -= dt;
     effect.nextTick -= dt;
     const progress = 1 - Math.max(0, effect.life) / effect.maxLife;
@@ -3124,11 +3343,29 @@ function updateEffects(dt) {
       effect.nextTick = effect.interval;
       if (effect.type === 'pollenCloud') {
         for (const mob of dynamicGrid.queryCircle(effect.x, effect.y, effect.radius)) {
-          if (mob._netType === 'mob' && !mob.dead) damageMob(mob, effect.damage, players.get(effect.ownerId), { hitX: mob.x, hitY: mob.y, trueDamage: true });
+          if (mob._netType !== 'mob' || mob.dead) continue;
+          const owner = players.get(effect.ownerId);
+          if (!damageMobInRadius(mob, effect.x, effect.y, effect.radius, effect.damage, owner, { trueDamage: true })) continue;
+          if (owner && effect.data.petalStats && !effect.hitIds.has(mob.id)) {
+            effect.hitIds.add(mob.id);
+            const state = { petalId: effect.data.petalId, lastImprintDashAt: effect.data.lastImprintDashAt };
+            applyPetalHitEffects(owner, state, { stats: effect.data.petalStats }, mob, mob.x, mob.y);
+            effect.data.lastImprintDashAt = state.lastImprintDashAt;
+          }
         }
       } else if (effect.type === 'webTrap') {
         for (const entity of dynamicGrid.queryCircle(effect.x, effect.y, effect.radius)) {
-          if (effect.ownerType === 'player' && entity._netType === 'mob') applyStatusToMob(entity, 'slow', effect.data.slow || 0.5, 0.5);
+          if (effect.ownerType === 'player' && entity._netType === 'mob' && !entity.dead) {
+            applyStatusToMob(entity, 'slow', effect.data.slow || 0.5, 0.5);
+            if (effect.damage > 0) damageMobInRadius(entity, effect.x, effect.y, effect.radius, effect.damage, players.get(effect.ownerId), { trueDamage: true });
+            if (effect.data.petalStats && players.has(effect.ownerId) && !effect.hitIds.has(entity.id)) {
+              effect.hitIds.add(entity.id);
+              const source = players.get(effect.ownerId);
+              const state = { petalId: effect.data.petalId, lastImprintDashAt: effect.data.lastImprintDashAt };
+              applyPetalHitEffects(source, state, { stats: effect.data.petalStats }, entity, entity.x, entity.y);
+              effect.data.lastImprintDashAt = state.lastImprintDashAt;
+            }
+          }
           if (effect.ownerType === 'mob' && entity._netType === 'player') {
             const p = players.get(entity.id);
             if (p) { p.stunUntil = Math.max(p.stunUntil, worldTime + 0.2); p.vx *= 0.75; p.vy *= 0.75; }
@@ -3146,9 +3383,8 @@ function updateEffects(dt) {
       } else if (effect.type === 'shockwave') {
         for (const mob of dynamicGrid.queryCircle(effect.x, effect.y, effect.radius)) {
           if (mob._netType !== 'mob' || mob.dead || effect.hitIds.has(mob.id)) continue;
-          if (dist2(effect.x, effect.y, mob.x, mob.y) > effect.radius * effect.radius) continue;
+          if (!damageMobInRadius(mob, effect.x, effect.y, effect.radius, effect.damage, players.get(effect.ownerId), { trueDamage: true })) continue;
           effect.hitIds.add(mob.id);
-          damageMob(mob, effect.damage, players.get(effect.ownerId), { hitX: mob.x, hitY: mob.y, trueDamage: true });
           const angle = Math.atan2(mob.y - effect.y, mob.x - effect.x);
           mob.x += Math.cos(angle) * (effect.data.knockback || 30) * 0.4;
           mob.y += Math.sin(angle) * (effect.data.knockback || 30) * 0.4;
@@ -3164,7 +3400,7 @@ function updateEffects(dt) {
         if (effect.data.instant) {
           effect.data.instant = false;
           for (const mob of dynamicGrid.queryCircle(effect.x, effect.y, effect.radius)) {
-            if (mob._netType === 'mob' && !mob.dead) damageMob(mob, effect.damage, players.get(effect.ownerId), { hitX: mob.x, hitY: mob.y, trueDamage: true });
+            if (mob._netType === 'mob') damageMobInRadius(mob, effect.x, effect.y, effect.radius, effect.damage, players.get(effect.ownerId), { trueDamage: true });
           }
         }
       } else if (effect.type === 'tentacleSlam') {
@@ -3188,7 +3424,10 @@ function updateEffects(dt) {
 }
 
 function updateSummons(dt) {
-  for (const summon of [...summons.values()]) {
+  const processing = summonUpdateScratch;
+  processing.length = 0;
+  for (const summon of summons.values()) processing.push(summon);
+  for (const summon of processing) {
     const owner = players.get(summon.ownerId);
     if (!owner || !owner.alive) { summons.delete(summon.id); continue; }
     summon.life -= dt;
@@ -3206,7 +3445,7 @@ function updateSummons(dt) {
         summon.attackTimer = summon.kind === 'tornado' ? 0.35 : 0.7;
         if (summon.kind === 'tornado') {
           for (const mob of dynamicGrid.queryCircle(summon.x, summon.y, summon.radius + 30)) {
-            if (mob._netType === 'mob') damageMob(mob, summon.damage * 0.55, owner, { hitX: mob.x, hitY: mob.y, trueDamage: true });
+            if (mob._netType === 'mob') damageMobInRadius(mob, summon.x, summon.y, summon.radius + 30, summon.damage * 0.55, owner, { trueDamage: true });
           }
         } else {
           damageMob(target, summon.damage, owner, { hitX: target.x, hitY: target.y });
@@ -3258,6 +3497,10 @@ function updatePickups(dt) {
     }
     for (const player of nearbyPlayers) {
       if (!canSeePickup(player, pickup)) continue;
+      // XP is credited to its contributor, not whichever squadmate reaches the
+      // visual pickup first. Other squad members get only the capped level-safe
+      // share applied by addXp.
+      if (pickup.type === 'xp' && pickup.ownerId && player.id !== pickup.ownerId) continue;
       // Bots politely wait 2.5s before vacuuming up a squadmate's drop, so a
       // human always gets first chance to grab loot they earned.
       if (player.isBot && pickup.ownerId !== player.id && worldTime - pickup.spawnTime < 2.5) continue;
@@ -3364,8 +3607,8 @@ function createBots() {
         waypointX: homePoint.x, waypointY: homePoint.y,
         sideStep: 1, lastThinkX: 0, lastThinkY: 0, powerScore: 0
       };
-      const pool = Object.values(B.PETAL_BY_ID).filter(p => (p.biome || 'garden') === biome.id);
-      const fallbackPool = Object.values(B.PETAL_BY_ID);
+      const pool = B.PETALS.filter(p => (p.biome || 'garden') === biome.id);
+      const fallbackPool = B.PETALS;
       const usable = pool.length >= 10 ? pool : fallbackPool;
       const unlocked = B.getUnlockedSlots(level);
       for (let slot = 0; slot < unlocked; slot++) {
@@ -3534,6 +3777,7 @@ function botsSeekHumanSquads() {
     for (const candidate of players.values()) {
       if (!candidate.isBot || candidate.alive === false || candidate.squadId) continue;
       if ((candidate.recruitCooldownUntil || 0) > worldTime) continue;
+      if (squadLevelMismatch(candidate, squad)) continue;
       const d = B.distance(human.x, human.y, candidate.x, candidate.y);
       if (d < bestD) { bestD = d; best = candidate; }
     }
@@ -3641,7 +3885,8 @@ function updateSpawners(dt) {
     // Human activity keeps a responsive local population. Resident bots are
     // serviced in a round-robin batch so 120 bots never all run spawn searches
     // on the same frame; each still gets regular mobs to fight and loot.
-    const bots = [];
+    const bots = botSpawnScratch;
+    bots.length = 0;
     for (const player of players.values()) {
       if (!player.alive) continue;
       if (player.isBot) { bots.push(player); continue; }
@@ -3664,7 +3909,7 @@ function updateSpawners(dt) {
     nextSuperAt = worldTime + B.SPAWNING.SUPER_INTERVAL / 1000 + randomRange(-10, 20);
     spawnSuperBoss();
   }
-  const nearPlayers = (alivePlayersCache || [...players.values()]).filter(p => !p.isBot);
+  const nearPlayers = aliveHumansCache;
   for (const [id, mob] of mobs) {
     if (mob.boss) continue;
     let near = false;
@@ -3687,8 +3932,12 @@ function tick() {
   const tickStart = performance.now();
   worldTime += DT;
   tickNumber++;
-  alivePlayersCache = [...players.values()];
-  aliveHumansCache = alivePlayersCache.filter(p => !p.isBot && p.alive);
+  alivePlayersCache.length = 0;
+  aliveHumansCache.length = 0;
+  for (const player of players.values()) {
+    alivePlayersCache.push(player);
+    if (!player.isBot && player.alive) aliveHumansCache.push(player);
+  }
   for (const player of players.values()) {
     if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, botStepDt(player));
   }
@@ -4006,6 +4255,20 @@ function announce(text, color) {
   io.emit('announcement', { text, color: color || '#ffe65d' });
 }
 
+function squadLevelMismatch(player, squad) {
+  if (!player || !squad) return null;
+  for (const memberId of squad.members) {
+    if (memberId === player.id) continue;
+    const member = players.get(memberId);
+    if (member && !B.isSquadLevelCompatible(player.level, member.level)) return member;
+  }
+  return null;
+}
+
+function squadLevelExplanation(player, member) {
+  return `${member.name} (Lv ${member.level}) is outside your squad level range. Members must be within ${B.PROGRESSION.SQUAD_LEVEL_RANGE} levels of one another (you are Lv ${player.level}).`;
+}
+
 function squadPayload(squad) {
   return {
     id: squad.id,
@@ -4045,6 +4308,22 @@ function leaveSquad(player) {
   if (socket) socket.emit('squadUpdate', null);
 }
 
+function enforceSquadLevelRange(player) {
+  const squad = player.squadId && squads.get(player.squadId);
+  if (!squad) return;
+  for (const memberId of [...squad.members]) {
+    if (memberId === player.id) continue;
+    const member = players.get(memberId);
+    if (!member || B.isSquadLevelCompatible(player.level, member.level)) continue;
+    const message = 'Squad separated: members must stay within ' + B.PROGRESSION.SQUAD_LEVEL_RANGE + ' levels.';
+    leaveSquad(member);
+    const memberSocket = io.sockets.sockets.get(member.socketId);
+    if (memberSocket) memberSocket.emit('toast', { text: message, color: '#ffe65d' });
+    const playerSocket = io.sockets.sockets.get(player.socketId);
+    if (playerSocket) playerSocket.emit('toast', { text: message, color: '#ffe65d' });
+  }
+}
+
 function createSquad(player) {
   leaveSquad(player);
   let code;
@@ -4057,12 +4336,16 @@ function createSquad(player) {
 
 function joinSquad(player, code) {
   const squad = [...squads.values()].find(s => s.code === String(code || '').toUpperCase().trim());
-  if (!squad || squad.members.size >= 4) return false;
+  if (!squad) return { ok: false, reason: 'missing' };
+  if (player.squadId === squad.id) return { ok: true };
+  if (squad.members.size >= 4) return { ok: false, reason: 'full' };
+  const mismatch = squadLevelMismatch(player, squad);
+  if (mismatch) return { ok: false, reason: 'level', member: mismatch };
   leaveSquad(player);
   squad.members.add(player.id);
   player.squadId = squad.id;
   sendSquadUpdate(squad);
-  return true;
+  return { ok: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -4179,7 +4462,7 @@ function craftBulk(player) {
     const groups = new Map();
     for (const petal of allPetals(player)) {
       if (petal.rarityIndex >= 7) continue;
-      const key = petal.petalId + '|' + petal.rarityIndex;
+      const key = B.petalStackKey(petal.petalId, petal.rarityIndex);
       groups.set(key, (groups.get(key) || 0) + 1);
     }
     let best = null;
@@ -4417,6 +4700,8 @@ io.on('connection', socket => {
     }
     const squad = squads.get(player.squadId);
     if (!squad || squad.members.size >= 4) { socket.emit('toast', { text: 'Your squad is full.', color: '#ff8585' }); return; }
+    const levelMismatch = squadLevelMismatch(bot, squad);
+    if (levelMismatch) { socket.emit('toast', { text: squadLevelExplanation(player, levelMismatch), color: '#ffe65d' }); return; }
     if (B.distance(player.x, player.y, bot.x, bot.y) > 4500) {
       socket.emit('toast', { text: bot.name + ' is too far away. Meet them in their biome.', color: '#ff8585' });
       return;
@@ -4468,7 +4753,13 @@ io.on('connection', socket => {
     const action = data && data.action;
     if (action === 'create') createSquad(player);
     else if (action === 'join') {
-      if (!joinSquad(player, data.code)) socket.emit('toast', { text: 'Squad not found or full.', color: '#ff8585' });
+      const result = joinSquad(player, data.code);
+      if (!result.ok) {
+        const text = result.reason === 'level'
+          ? squadLevelExplanation(player, result.member)
+          : result.reason === 'full' ? 'That squad is full.' : 'Squad not found.';
+        socket.emit('toast', { text, color: result.reason === 'level' ? '#ffe65d' : '#ff8585' });
+      }
     } else if (action === 'leave') leaveSquad(player);
   });
 

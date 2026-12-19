@@ -22,7 +22,7 @@
       </div>
       <p class="tagline">Grow a petal ring. Portal across a giant world. Hunt Supers with your squad.</p>
       <div class="title-badges">
-        <span>351 PETALS</span><span>182 MOBS</span><span>12 BIOMES</span><span>8 RARITIES</span><span>GIANT WORLD</span>
+        <span>351 PETALS</span><span>383 MOBS</span><span>12 BIOMES</span><span>8 RARITIES</span><span>GIANT WORLD</span>
       </div>
 
       <div class="login-fields">
@@ -150,6 +150,7 @@
         <button id="squad-button" class="hud-button">SQUAD <kbd>X</kbd></button>
         <button id="mouse-button" class="hud-button">MOUSE FOLLOW <span id="mouse-toggle-state">OFF</span></button>
         <button id="sound-button" class="hud-button">SOUND <span id="sound-toggle-state">ON</span></button>
+        <button id="settings-button" class="hud-button" type="button" title="Settings" aria-label="Settings">⚙</button>
       </div>
 
       <div id="mobile-controls" class="mobile-controls" role="group" aria-label="Touch controls">
@@ -248,7 +249,7 @@
         <div id="inventory-rarity-chips" class="rarity-chips"></div>
         <div class="inv-view-tabs">
           <button id="inv-view-backpack" class="chat-tab active">BACKPACK</button>
-          <button id="inv-view-dex" class="chat-tab">PETALDEX · ALL 301</button>
+          <button id="inv-view-dex" class="chat-tab">PETALDEX · ALL 351</button>
           <span id="dex-selected-label" class="inv-match-count"></span>
         </div>
         <div class="inventory-layout">
@@ -271,6 +272,27 @@
         <div class="modal-eyebrow">UP TO 4 FLOWERS</div>
         <h2 id="squad-title">Squad</h2>
         <div id="squad-content" class="squad-content"></div>
+      </div>
+    </div>
+
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-card settings-card">
+        <button class="modal-close" data-close="settings" aria-label="Close settings">×</button>
+        <div class="modal-eyebrow">GAME OPTIONS</div>
+        <h2 id="settings-title">Settings</h2>
+        <p class="modal-copy">Keep the soundscape at a level that leaves combat cues clear.</p>
+        <div class="settings-row">
+          <div><strong>Background music</strong><span>Soft synthesized ambient notes</span></div>
+          <button id="music-toggle" class="mini-button">ON</button>
+        </div>
+        <label class="settings-volume" for="music-volume">
+          <span>Music volume</span><strong id="music-volume-value">25%</strong>
+          <input id="music-volume" type="range" min="0" max="100" step="1" value="25">
+        </label>
+        <div class="settings-row">
+          <div><strong>Gameplay sound effects</strong><span>Combat, loot, crafting and alerts</span></div>
+          <button id="effects-toggle" class="mini-button">ON</button>
+        </div>
       </div>
     </div>
   </main>

@@ -44,8 +44,8 @@ Local development needs no database: just run `npm start` and accounts go to `da
 
 - **64,000 x 64,000** giant world with **12 portal-connected biomes**: Garden, Meadow, Desert, Jungle, Tundra, Ocean, Volcano, Sewers, Void, Crystal, Sky Isles and Nether.
 - Zone difficulty rules the loot: Garden spawns Commons, Crystal spawns Mythic, Ultra and Super creatures. Portals around the Garden hub (plus ring portals between biomes) connect everything.
-- **351 petals** (51 core petals + 300 biome variants) and **182 mobs** (50 original, 120 biome creatures, and 12 new species). Every kill drops walk-over petal loot into your unlimited backpack.
-- **72 AI flower bots** live across the 12 biomes: six in every biome, ready to form squads or invite.
+- **351 active petals** (51 core designs + 300 mechanic imprints) and **383 mobs** across 12 biome rosters, including 200 new tactical frontier creatures. Retired palette-only petals remain resolvable in existing saves but are no longer in new loot pools.
+- **120 AI flower bots** live across the 12 biomes: ten in every biome, distributed among their progression zones.
 - **Super boss events** fire regularly: strong bots race through portals to the spawn. Anyone who deals **10% or more of a boss's health** gets guaranteed boss-rarity loot.
 - Creatures, petals, plants, and terrain use smooth shaded vector-style canvas art with preserved movement and wing animations.
 
