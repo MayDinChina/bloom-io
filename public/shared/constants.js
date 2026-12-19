@@ -156,7 +156,7 @@
     BOSS_INTERVAL: 45000,
     SUPER_INTERVAL: 95000,
     MAX_BOSSES: 6,
-    BOT_COUNT_PER_BIOME: 4
+    BOT_COUNT_PER_BIOME: 6
   });
 
   const SUPER_LOOT = Object.freeze({
@@ -515,7 +515,7 @@
     }
   ]);
 
-  // --- 200 additional petals -------------------------------------------------
+  // --- Biome-variant petal families -----------------------------------------
   // Twenty mechanic families, each with ten elemental variants. Every variant is a
   // distinct data definition: unique id/name, its own damage, durability, reload,
   // colors, biome affinity and the effect statistics understood by the server and
@@ -545,7 +545,12 @@
     { noun: 'Venomspitter', category: 'ranged', shape: 'stinger', description: 'Spits fast venom darts that poison whatever they pierce.', stats: { damage: 9, durability: 17, reload: 1.4, knockback: 5, radius: 12, projectileSpeed: 470, projectileLife: 1.15, pierce: 1, poison: 6, poisonDuration: 3 } },
     { noun: 'Frostnova', category: 'control', shape: 'frost', description: 'Bursts a chilling shockwave on impact that shoves packs back.', stats: { damage: 7, durability: 21, reload: 2.1, knockback: 10, radius: 14, chill: 0.3, chillDuration: 2.5, shockRadius: 92, shockKnockback: 46 } },
     { noun: 'Soulleech', category: 'melee', shape: 'fang', description: 'A hungry fang that drains life from everything it touches.', stats: { damage: 10, durability: 17, reload: 1.5, knockback: 7, radius: 13, lifesteal: 0.22 } },
-    { noun: 'Thornspray', category: 'ranged', shape: 'cactus', description: 'Sprays five thorn needles in a fan with every attack.', stats: { damage: 5, durability: 18, reload: 1.2, knockback: 3, radius: 12, projectileSpeed: 510, projectileLife: 0.85, projectileCount: 5, thorns: 4 } }
+    { noun: 'Thornspray', category: 'ranged', shape: 'cactus', description: 'Sprays five thorn needles in a fan with every attack.', stats: { damage: 5, durability: 18, reload: 1.2, knockback: 3, radius: 12, projectileSpeed: 510, projectileLife: 0.85, projectileCount: 5, thorns: 4 } },
+    { noun: 'Thornstar', category: 'melee', shape: 'saw', description: 'A finely serrated bloom that bites through armor.', stats: { damage: 15, durability: 20, reload: 1.55, knockback: 9, radius: 14, armorPierce: 0.25 } },
+    { noun: 'Sporeveil', category: 'control', shape: 'pollen', description: 'Sheds a drifting spore cloud that lingers around the fight.', stats: { damage: 4, durability: 18, reload: 1.8, knockback: 2, radius: 12, cloudRadius: 52, cloudLife: 4.2, cloudInterval: 0.35 } },
+    { noun: 'Bloomshield', category: 'defense', shape: 'shell', description: 'A layered petal that steadily rebuilds your overshield.', stats: { damage: 4, durability: 30, reload: 2, knockback: 5, radius: 15, shield: 18, shieldRecharge: 4 } },
+    { noun: 'Cometseed', category: 'ranged', shape: 'missile', description: 'Launches a bright seed that bursts on impact.', stats: { damage: 10, durability: 18, reload: 1.9, knockback: 6, radius: 12, projectileSpeed: 500, projectileLife: 1.2, explosionRadius: 52, explosionDamage: 12 } },
+    { noun: 'Sunbell', category: 'support', shape: 'dahlia', description: 'A warm, sunlit bloom that restores a little health over time.', stats: { damage: 1, durability: 20, reload: 2, knockback: 1, radius: 13, regen: 2.5, healingMultiplier: 0.1 } }
   ];
 
   const EXTRA_PETAL_PREFIXES = [
@@ -982,9 +987,8 @@
     }
   ]);
 
-  // --- 100 additional mobs ---------------------------------------------------
-  // Twenty creatures for each of the five new biomes. Every entry is a complete
-  // definition: behavior state machine, visual shape/colors, stats, tier and drops.
+  // --- Additional biome creatures -------------------------------------------
+  // Every entry is a complete definition with a behavior, visual, stats and drops.
   const EXTRA_MOB_NAMES = {
     meadow: ['Daisy Runner', 'Clover Grazer', 'Butterbug', 'Pollen Sprite', 'Meadow Moth', 'Dandelion Darter', 'Sunpetal Beetle', 'Grasshopper', 'Breeze Wisp', 'Honeymouse', 'Petal Goblin', 'Wildflower Drifter', 'Clover Centipede', 'Dewdrop Beetle', 'Meadow Mantid', 'Pasture Rat', 'Bloomshade Spider', 'Songbird Wasp', 'Queen of the Meadow', 'Great Bloomwhale'],
     tundra: ['Frost Wolf', 'Ice Hare', 'Snow Beetle', 'Glacier Crab', 'Blizzard Moth', 'Ice Spider', 'Chill Penguin', 'Frost Wisp', 'Horned Hare', 'Frostbite Queen', 'Snow Fox', 'Ice Mantis', 'Frozen Ladybug', 'Aurora Moth', 'Tundra Ox', 'Snow Locust', 'Glacier Leech', 'Whiteout Wasp', 'Yeti Cub', 'Ancient Icefather'],
@@ -1055,7 +1059,47 @@
     });
   }));
 
-  const ALL_PRIMARY_MOBS_FOR_EXPORT = Object.freeze(MOBS.concat(EXTRA_MOBS));
+  const ADDITIONAL_MOB_ARCHETYPES = Object.freeze([
+    { id: 'dewwingMoth', name: 'Dewwing Moth', biome: 'garden', behavior: 'wander', shape: 'moth', tier: 1, color: '#f5d9ae', accent: '#925d74' },
+    { id: 'cloverShell', name: 'Cloverback Beetle', biome: 'meadow', behavior: 'charger', shape: 'beetle', tier: 2, color: '#75a85b', accent: '#e6c876' },
+    { id: 'glasswingScarab', name: 'Glasswing Scarab', biome: 'desert', behavior: 'charger', shape: 'scarab', tier: 2, color: '#b67b50', accent: '#f2d594' },
+    { id: 'orchidMantis', name: 'Orchid Mantis', biome: 'jungle', behavior: 'mantis', shape: 'mantis', tier: 3, color: '#a6c85c', accent: '#bb72b2' },
+    { id: 'snowflakeMoth', name: 'Snowflake Moth', biome: 'tundra', behavior: 'wander', shape: 'moth', tier: 2, color: '#c4e7f2', accent: '#729cc5' },
+    { id: 'reefGuardian', name: 'Reef Guardian', biome: 'ocean', behavior: 'crab', shape: 'crab', tier: 3, color: '#e68e79', accent: '#79d9cc' },
+    { id: 'cinderWasp', name: 'Cinder Wasp', biome: 'volcano', behavior: 'wasp', shape: 'wasp', tier: 2, color: '#ed8245', accent: '#53251f' },
+    { id: 'lanternMoth', name: 'Lantern Moth', biome: 'sewers', behavior: 'moth', shape: 'moth', tier: 2, color: '#a8bd65', accent: '#d8d68b' },
+    { id: 'starlessSpider', name: 'Starless Spider', biome: 'void', behavior: 'spider', shape: 'spider', tier: 3, color: '#55447d', accent: '#e08bff' },
+    { id: 'prismHopper', name: 'Prism Hopper', biome: 'crystal', behavior: 'locust', shape: 'locust', tier: 2, color: '#68c9b6', accent: '#f2a4f5' },
+    { id: 'cloudMoth', name: 'Cloud Moth', biome: 'sky', behavior: 'wander', shape: 'moth', tier: 2, color: '#d8efff', accent: '#8f9ee4' },
+    { id: 'emberScarab', name: 'Ember Scarab', biome: 'nether', behavior: 'charger', shape: 'helBeetle', tier: 3, color: '#8e403a', accent: '#ff9a4f' }
+  ]);
+
+  const ADDITIONAL_MOBS = Object.freeze(ADDITIONAL_MOB_ARCHETYPES.map((archetype, index) => {
+    const biome = BIOMES[archetype.biome];
+    const dropPool = ALL_PETALS.filter(petal => petal.biome === archetype.biome);
+    const pool = dropPool.length ? dropPool : ALL_PETALS;
+    return {
+      id: archetype.id,
+      name: archetype.name,
+      biome: archetype.biome,
+      behavior: archetype.behavior,
+      tier: archetype.tier,
+      stats: {
+        hp: 34 + biome.difficulty * 10 + archetype.tier * 22,
+        damage: 6 + biome.difficulty + archetype.tier * 3,
+        speed: 76 + (index % 4) * 13,
+        radius: 15 + archetype.tier * 2,
+        xp: 10 + biome.difficulty * 2 + archetype.tier * 6,
+        armor: biome.difficulty * 2 + archetype.tier * 3
+      },
+      visual: { shape: archetype.shape, color: archetype.color, accent: archetype.accent, size: 1 + archetype.tier * 0.08 },
+      drops: [0, 1, 2].map(offset => pool[(index + offset * 3) % pool.length].id),
+      boss: false,
+      description: archetype.name + ' roams the ' + biome.name + ', bringing a new silhouette and a fresh petal drop pool.'
+    };
+  }));
+
+  const ALL_PRIMARY_MOBS_FOR_EXPORT = Object.freeze(MOBS.concat(EXTRA_MOBS, ADDITIONAL_MOBS));
 
   // Complete supporting definitions used by splitting mobs and boss summons.
   // They live outside the 50-entry spawn roster but are fully implemented creatures.

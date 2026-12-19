@@ -19,7 +19,7 @@
   const DPR = Math.max(1, Math.min(1.5, window.devicePixelRatio || 1));
   const worldStatics = B.generateWorldStatics(B.STATIC_WORLD_SEED);
   const groundTileCache = new Map();
-  const GROUND_TILE_CACHE_LIMIT = 2048;
+  const GROUND_TILE_CACHE_LIMIT = 1536;
 
   const state = {
     connected: false,
@@ -588,7 +588,7 @@
     icon.height = 64;
     if (cssSize) { icon.style.width = cssSize + 'px'; icon.style.height = cssSize + 'px'; }
     const context = icon.getContext('2d');
-    context.imageSmoothingEnabled = false;
+    context.imageSmoothingEnabled = true;
     context.drawImage(petalSprite(petalId, rarityIndex, 1), 0, 0, 64, 64);
     return icon;
   }
@@ -618,7 +618,7 @@
           continue;
         }
         button.style.setProperty('--rarity', rarityColor(petal.rarity));
-        iconCtx.imageSmoothingEnabled = false;
+        iconCtx.imageSmoothingEnabled = true;
         iconCtx.drawImage(petalSprite(petal.petalId, petal.rarity, 1), 4, 4, 80, 80);
         const view = findPetalView(petal.uid);
         const hp = view ? view.hp : petal.hp;
@@ -1580,17 +1580,17 @@
         if (!cachedTile) {
           const biome = B.getBiomeAt(x + tile / 2, y + tile / 2);
           const tileContextCanvas = document.createElement('canvas');
-          tileContextCanvas.width = tile;
-          tileContextCanvas.height = tile;
+          tileContextCanvas.width = Math.round(tile * DPR);
+          tileContextCanvas.height = Math.round(tile * DPR);
           const tileContext = tileContextCanvas.getContext('2d');
           if (!tileContext) throw new Error('Unable to create cached ground tile canvas.');
+          tileContext.setTransform(DPR, 0, 0, DPR, 0, 0);
+          tileContext.imageSmoothingEnabled = true;
           const mainContext = ctx;
           ctx = tileContext;
           try {
             const h = hash2(tx, ty, 19);
             ctx.fillStyle = B.BIOMES[biome].color;
-            ctx.fillRect(0, 0, tile + 1, tile + 1);
-            ctx.fillStyle = h > 0.5 ? 'rgba(255,255,255,0.027)' : 'rgba(0,0,0,0.027)';
             ctx.fillRect(0, 0, tile + 1, tile + 1);
             drawBiomeTile(0, 0, tile, biome, tx, ty, h);
           } finally {
@@ -1738,93 +1738,7 @@
         ctx.beginPath(); ctx.ellipse(x + 30, y + 33, 15, 6, 0.4, 0, TAU); ctx.fill();
       }
     }
-    drawPixelTileDetails(x, y, tile, biome, tx, ty, h);
     ctx.restore();
-  }
-
-  // Chunky deterministic pixel clusters on top of each biome tile, in the spirit
-  // of dense pixel-art MMORPG ground: stepped highlights, cracks, sparkles, foam.
-  function drawPixelTileDetails(x, y, tile, biome, tx, ty, h) {
-    const snap = (base, seed, span) => Math.round((base + hash2(tx, ty, seed) * span) / 4) * 4;
-    const px = (rx, ry, w, hh, color) => { ctx.fillStyle = color; ctx.fillRect(rx, ry, w, hh); };
-    if (biome === 'garden' || biome === 'meadow') {
-      for (let i = 0; i < 5; i++) {
-        const gx = snap(x + 4, i + 3, tile - 10);
-        const gy = snap(y + 16, i + 23, tile - 24);
-        px(gx, gy, 3, 7, 'rgba(28,92,36,0.75)');
-        px(gx + 3, gy + 2, 3, 5, 'rgba(120,200,96,0.75)');
-      }
-      if (h > 0.82) {
-        const fx = snap(x + 10, 71, tile - 20);
-        const fy = snap(y + 12, 72, tile - 22);
-        px(fx, fy + 4, 2, 6, '#2d6b34');
-        px(fx - 2, fy, 6, 5, h > 0.92 ? '#ffe65d' : '#f4a6c1');
-        px(fx, fy + 1, 2, 2, '#fff9e9');
-      }
-      if (h < 0.08) { px(snap(x + 8, 81, tile - 24), snap(y + 8, 82, tile - 24), 6, 4, 'rgba(120,118,104,0.8)'); }
-    } else if (biome === 'desert') {
-      for (let i = 0; i < 5; i++) px(snap(x + 4, i + 31, tile - 10), snap(y + 4, i + 41, tile - 10), 3, 3, 'rgba(146,108,52,0.65)');
-      if (h > 0.93) {
-        const cx = snap(x + 18, 91, tile - 36);
-        const cy = snap(y + 22, 92, tile - 40);
-        px(cx, cy, 5, 13, '#3f8f4c'); px(cx - 6, cy + 3, 4, 3, '#3f8f4c'); px(cx - 6, cy, 3, 6, '#3f8f4c');
-        px(cx + 1, cy + 1, 2, 11, '#7cc46a'); px(cx - 1, cy - 3, 3, 3, '#f4a6c1');
-      }
-    } else if (biome === 'jungle') {
-      for (let i = 0; i < 3; i++) {
-        const lx = snap(x + 6, i + 51, tile - 22);
-        const ly = snap(y + 6, i + 61, tile - 22);
-        px(lx, ly, 10, 4, 'rgba(20,74,38,0.8)'); px(lx + 4, ly - 3, 8, 4, 'rgba(46,122,62,0.8)');
-        px(lx + 2, ly + 4, 6, 3, 'rgba(84,160,84,0.7)');
-      }
-    } else if (biome === 'tundra') {
-      ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
-      const sx = snap(x + 10, 101, tile - 20);
-      const sy = snap(y + 10, 102, tile - 20);
-      ctx.beginPath(); ctx.moveTo(sx - 4, sy); ctx.lineTo(sx + 5, sy); ctx.moveTo(sx, sy - 4); ctx.lineTo(sx, sy + 5); ctx.stroke();
-      for (let i = 0; i < 3; i++) px(snap(x + 8, i + 111, tile - 16), snap(y + 8, i + 121, tile - 16), 8, 3, 'rgba(140,180,200,0.55)');
-    } else if (biome === 'ocean') {
-      for (let sLine = 0; sLine < 3; sLine++) {
-        const baseX = x + 4 + sLine * 18;
-        const baseY = y + 10 + sLine * 16 + Math.round(h * 8 / 4) * 4;
-        px(baseX, baseY, 10, 3, 'rgba(190,245,250,0.55)');
-        px(baseX + 10, baseY + 3, 8, 3, 'rgba(160,225,245,0.45)');
-        px(baseX + 18, baseY + 6, 6, 3, 'rgba(210,250,255,0.4)');
-      }
-      if (h > 0.9) px(snap(x + 8, 131, tile - 16), snap(y + 8, 132, tile - 16), 5, 3, 'rgba(255,255,255,0.65)');
-    } else if (biome === 'volcano') {
-      for (let i = 0; i < 3; i++) px(snap(x + 4, i + 141, tile - 20), snap(y + 4, i + 151, tile - 20), 12, 5, 'rgba(30,14,10,0.55)');
-      const lx = snap(x + 8, 161, tile - 30);
-      const ly = snap(y + 12, 162, tile - 26);
-      px(lx, ly, 12, 3, '#ff7a3d'); px(lx + 10, ly + 3, 9, 3, '#ff9d3d'); px(lx + 17, ly + 6, 7, 3, '#ffd65d');
-    } else if (biome === 'void') {
-      for (let i = 0; i < 4; i++) {
-        const sx = snap(x + 6, i + 171, tile - 12);
-        const sy = snap(y + 6, i + 181, tile - 12);
-        px(sx, sy, 3, 3, i % 2 ? '#c76dff' : '#ffffff');
-        if (i % 2 === 0) { px(sx - 3, sy + 1, 9, 1, 'rgba(255,255,255,0.5)'); px(sx + 1, sy - 3, 1, 9, 'rgba(255,255,255,0.5)'); }
-      }
-    } else if (biome === 'crystal') {
-      const cx = snap(x + 16, 191, tile - 32);
-      const cy = snap(y + 30, 192, tile - 34);
-      px(cx, cy, 4, 12, '#5fe8c8'); px(cx + 4, cy + 5, 4, 8, '#2bffa3'); px(cx - 4, cy + 7, 4, 6, '#b8fff2');
-      px(cx + 1, cy - 3, 2, 3, '#ffffff');
-      if (h > 0.85) px(snap(x + 8, 201, tile - 16), snap(y + 8, 202, tile - 16), 3, 3, '#ffffff');
-    } else if (biome === 'sky') {
-      for (let i = 0; i < 3; i++) px(snap(x + 6, i + 241, tile - 20), snap(y + 6, i + 251, tile - 20), 8, 3, 'rgba(255,255,255,0.75)');
-      if (h > 0.85) { const sx = snap(x + 10, 261, tile - 20); const sy = snap(y + 10, 262, tile - 20); px(sx, sy, 3, 3, '#ffffff'); px(sx - 3, sy + 1, 9, 1, 'rgba(255,255,255,0.7)'); px(sx + 1, sy - 3, 1, 9, 'rgba(255,255,255,0.7)'); }
-    } else if (biome === 'nether') {
-      const lx = snap(x + 6, 271, tile - 26);
-      const ly = snap(y + 10, 272, tile - 22);
-      px(lx, ly, 10, 3, '#ff7a3d'); px(lx + 8, ly + 3, 8, 3, '#ff9d3d'); px(lx + 15, ly + 6, 6, 3, '#ffd65d');
-      for (let i = 0; i < 3; i++) px(snap(x + 6, i + 281, tile - 12), snap(y + 6, i + 291, tile - 12), 3, 3, 'rgba(255,160,80,0.8)');
-    } else {
-      // Sewers: moss pixels along the brick mortar and dark crack steps.
-      for (let i = 0; i < 4; i++) px(snap(x + 4, i + 211, tile - 12), snap(y + 4, i + 221, tile - 12), 5, 3, 'rgba(96,150,80,0.55)');
-      const kx = snap(x + 10, 231, tile - 24);
-      const ky = snap(y + 10, 232, tile - 24);
-      px(kx, ky, 8, 2, 'rgba(10,14,14,0.7)'); px(kx + 6, ky + 2, 2, 7, 'rgba(10,14,14,0.7)'); px(kx + 8, ky + 9, 7, 2, 'rgba(10,14,14,0.6)');
-    }
   }
 
   function drawDecorations(bounds) {
@@ -2091,21 +2005,25 @@
     }
   }
 
-  function drawPixelCanopy(circle, palette) {
-    const cell = Math.max(4, Math.round(circle.r / 8));
-    const seed = Math.round(circle.x) + Math.round(circle.y);
-    ctx.save();
-    ctx.beginPath(); ctx.arc(circle.x, circle.y, circle.r, 0, TAU); ctx.clip();
-    for (let gy = -circle.r; gy < circle.r; gy += cell) {
-      for (let gx = -circle.r; gx < circle.r; gx += cell) {
-        const h = hash2(Math.round(circle.x / cell) + gx / cell, Math.round(circle.y / cell) + gy / cell, seed % 997);
-        if (h < 0.12) continue;
-        ctx.fillStyle = (gx < 0 && gy < -circle.r * 0.2) ? palette.light : (h > 0.62 ? palette.mid : palette.dark);
-        ctx.fillRect(circle.x + gx, circle.y + gy, cell + 1, cell + 1);
-      }
+  function drawVectorCanopy(circle, palette) {
+    const gradient = ctx.createRadialGradient(
+      circle.x - circle.r * 0.34, circle.y - circle.r * 0.42, circle.r * 0.08,
+      circle.x, circle.y, circle.r * 1.08
+    );
+    gradient.addColorStop(0, palette.light);
+    gradient.addColorStop(0.52, palette.mid);
+    gradient.addColorStop(1, palette.dark);
+    ctx.fillStyle = gradient;
+    for (let i = 0; i < 6; i++) {
+      const angle = i / 6 * TAU;
+      const leafX = circle.x + Math.cos(angle) * circle.r * 0.36;
+      const leafY = circle.y + Math.sin(angle) * circle.r * 0.32;
+      ctx.beginPath();
+      ctx.ellipse(leafX, leafY, circle.r * 0.56, circle.r * 0.42, angle, 0, TAU);
+      ctx.fill();
     }
-    ctx.restore();
-    ctx.strokeStyle = '#142018'; ctx.lineWidth = 2;
+    ctx.strokeStyle = '#285a36';
+    ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(circle.x, circle.y, circle.r, 0, TAU); ctx.stroke();
   }
 
@@ -2114,7 +2032,7 @@
     ctx.lineWidth = 2;
     if (circle.type === 'tree') {
       ctx.fillStyle = '#39794a'; ctx.beginPath(); ctx.arc(circle.x, circle.y, circle.r, 0, TAU); ctx.fill();
-      drawPixelCanopy(circle, { dark: '#2e6b3a', mid: '#4d9449', light: '#8fd477' });
+      drawVectorCanopy(circle, { dark: '#2e6b3a', mid: '#4d9449', light: '#b5e58e' });
     } else if (circle.type === 'cactus') {
       ctx.fillStyle = '#3f8f4c';
       roundedRect(ctx, circle.x - circle.r * 0.3, circle.y - circle.r, circle.r * 0.6, circle.r * 2, circle.r * 0.28); ctx.fill(); ctx.stroke();
@@ -2124,22 +2042,25 @@
       for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(circle.x, circle.y + i * circle.r * 0.3); ctx.lineTo(circle.x - circle.r * 0.48, circle.y + i * circle.r * 0.3 - 3); ctx.stroke(); }
     } else if (circle.type === 'shrub') {
       ctx.fillStyle = '#3d7a3e'; ctx.beginPath(); ctx.arc(circle.x, circle.y, circle.r, 0, TAU); ctx.fill();
-      drawPixelCanopy(circle, { dark: '#356b36', mid: '#5da34e', light: '#9ad67e' });
+      drawVectorCanopy(circle, { dark: '#356b36', mid: '#5da34e', light: '#b7e593' });
     } else if (circle.type === 'rock' || ['iceRock', 'obsidian', 'voidRock', 'crystal'].includes(circle.type)) {
       const rockColors = { iceRock: '#9fc3d4', obsidian: '#3a2a33', voidRock: '#4a3873', crystal: '#5fe8c8' };
-      ctx.fillStyle = rockColors[circle.type] || '#6b747a';
       const rockPoints = [[circle.x - circle.r, circle.y + circle.r * 0.4], [circle.x - circle.r * 0.55, circle.y - circle.r * 0.7], [circle.x + circle.r * 0.2, circle.y - circle.r], [circle.x + circle.r, circle.y - circle.r * 0.15], [circle.x + circle.r * 0.7, circle.y + circle.r * 0.75], [circle.x - circle.r * 0.4, circle.y + circle.r * 0.9]];
+      const base = rockColors[circle.type] || '#6b747a';
+      const rockGradient = ctx.createLinearGradient(circle.x - circle.r, circle.y - circle.r, circle.x + circle.r, circle.y + circle.r);
+      rockGradient.addColorStop(0, shade(base, 42));
+      rockGradient.addColorStop(0.55, base);
+      rockGradient.addColorStop(1, shade(base, -32));
+      ctx.fillStyle = rockGradient;
       polygon(ctx, rockPoints); ctx.fill(); ctx.stroke();
       ctx.save();
       polygon(ctx, rockPoints); ctx.clip();
-      const cell = Math.max(4, Math.round(circle.r / 7));
-      for (let gy = -circle.r; gy < circle.r; gy += cell) {
-        for (let gx = -circle.r; gx < circle.r; gx += cell) {
-          const h = hash2(Math.round(circle.x / cell) + gx / cell, Math.round(circle.y / cell) + gy / cell, 77);
-          if (gx < -circle.r * 0.25 && gy < 0 && h > 0.35) { ctx.fillStyle = 'rgba(255,255,255,0.20)'; ctx.fillRect(circle.x + gx, circle.y + gy, cell, cell); }
-          else if (gy > circle.r * 0.35 && h > 0.4) { ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(circle.x + gx, circle.y + gy, cell, cell); }
-        }
-      }
+      ctx.fillStyle = 'rgba(255,255,255,0.18)';
+      polygon(ctx, [[circle.x - circle.r * 0.65, circle.y - circle.r * 0.42], [circle.x - circle.r * 0.3, circle.y - circle.r * 0.75], [circle.x + circle.r * 0.25, circle.y - circle.r * 0.58], [circle.x - circle.r * 0.05, circle.y - circle.r * 0.2]]);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,0.16)';
+      polygon(ctx, [[circle.x - circle.r * 0.2, circle.y + circle.r * 0.18], [circle.x + circle.r * 0.34, circle.y + circle.r * 0.04], [circle.x + circle.r * 0.8, circle.y + circle.r * 0.55], [circle.x + circle.r * 0.22, circle.y + circle.r * 0.72]]);
+      ctx.fill();
       ctx.restore();
       ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.beginPath(); ctx.ellipse(circle.x - circle.r * 0.2, circle.y - circle.r * 0.4, circle.r * 0.35, circle.r * 0.15, -0.3, 0, TAU); ctx.fill();
       if (circle.type === 'crystal') {
@@ -2153,19 +2074,26 @@
   }
 
   // -------------------------------------------------------------------------
-  // 32x32 pixel-art sprites. Vector art is pre-rendered into chunky 32px canvases
-  // once, then blitted big with nearest-neighbour scaling for a true pixel look.
+  // Vector creature sprites are cached at high resolution to keep edges smooth.
   // -------------------------------------------------------------------------
-  const SPRITE_SIZE = 32;
+  const SPRITE_SIZE = 96;
+  const SPRITE_SCALE = SPRITE_SIZE / 32;
   const petalSpriteCache = new Map();
   const mobSpriteCache = new Map();
   const segmentSpriteCache = new Map();
   const playerSpriteCache = new Map();
+  const SPRITE_CACHE_LIMIT = 512;
 
   function makeSpriteCanvas() {
     const sprite = document.createElement('canvas');
     sprite.width = SPRITE_SIZE;
     sprite.height = SPRITE_SIZE;
+    return sprite;
+  }
+
+  function cacheSprite(cache, key, sprite, limit) {
+    if (cache.size >= limit) cache.delete(cache.keys().next().value);
+    cache.set(key, sprite);
     return sprite;
   }
 
@@ -2176,10 +2104,10 @@
     if (sprite) return sprite;
     sprite = makeSpriteCanvas();
     const sctx = sprite.getContext('2d');
-    sctx.imageSmoothingEnabled = false;
-    drawPetalAt(sctx, SPRITE_SIZE / 2, SPRITE_SIZE / 2, 0, petalId, rarityIndex, 1.05, bucket / 3);
-    petalSpriteCache.set(key, sprite);
-    return sprite;
+    sctx.imageSmoothingEnabled = true;
+    sctx.scale(SPRITE_SCALE, SPRITE_SCALE);
+    drawPetalAt(sctx, 16, 16, 0, petalId, rarityIndex, 1.05, bucket / 3);
+    return cacheSprite(petalSpriteCache, key, sprite, SPRITE_CACHE_LIMIT);
   }
 
   function drawPetalSprite(x, y, angle, petalId, rarityIndex, worldRadius, hpRatio) {
@@ -2188,7 +2116,7 @@
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(angle || 0);
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = true;
     ctx.drawImage(sprite, -size / 2, -size / 2, size, size);
     ctx.restore();
   }
@@ -2199,7 +2127,7 @@
     context.save();
     context.translate(x, y);
     context.rotate(angle || 0);
-    context.imageSmoothingEnabled = false;
+    context.imageSmoothingEnabled = true;
     context.drawImage(sprite, -size / 2, -size / 2, size, size);
     context.restore();
   }
@@ -2211,11 +2139,11 @@
     if (sprite) return sprite;
     sprite = makeSpriteCanvas();
     const sctx = sprite.getContext('2d');
-    sctx.imageSmoothingEnabled = false;
-    sctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2);
+    sctx.imageSmoothingEnabled = true;
+    sctx.scale(SPRITE_SCALE, SPRITE_SCALE);
+    sctx.translate(16, 16);
     drawMobShape(sctx, def.visual.shape, def.visual, { closed: false, expanded: false, angle: 0 }, 11, animFrame * 0.6);
-    mobSpriteCache.set(key, sprite);
-    return sprite;
+    return cacheSprite(mobSpriteCache, key, sprite, SPRITE_CACHE_LIMIT);
   }
 
   function segmentSprite(mob, def, isHead) {
@@ -2224,11 +2152,11 @@
     if (sprite) return sprite;
     sprite = makeSpriteCanvas();
     const sctx = sprite.getContext('2d');
-    sctx.imageSmoothingEnabled = false;
-    sctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2);
+    sctx.imageSmoothingEnabled = true;
+    sctx.scale(SPRITE_SCALE, SPRITE_SCALE);
+    sctx.translate(16, 16);
     drawCentipedeSegment(sctx, mob, def, isHead, 9.5);
-    segmentSpriteCache.set(key, sprite);
-    return sprite;
+    return cacheSprite(segmentSpriteCache, key, sprite, 256);
   }
 
   function drawFaceOn(context, radius, attacking, defending, hpRatio) {
@@ -2270,8 +2198,9 @@
     if (sprite) return sprite;
     sprite = makeSpriteCanvas();
     const sctx = sprite.getContext('2d');
-    sctx.imageSmoothingEnabled = false;
-    sctx.translate(SPRITE_SIZE / 2, SPRITE_SIZE / 2);
+    sctx.imageSmoothingEnabled = true;
+    sctx.scale(SPRITE_SCALE, SPRITE_SCALE);
+    sctx.translate(16, 16);
     const radius = 8;
     for (let i = 0; i < 7; i++) {
       const angle = i / 7 * TAU + 0.15;
@@ -2279,7 +2208,11 @@
       sctx.beginPath(); sctx.arc(Math.cos(angle) * radius * 0.84, Math.sin(angle) * radius * 0.84, radius * 0.35, 0, TAU); sctx.fill();
       sctx.strokeStyle = '#142018'; sctx.lineWidth = 1.4; sctx.stroke();
     }
-    sctx.fillStyle = color;
+    const bodyGradient = sctx.createRadialGradient(-radius * 0.35, -radius * 0.42, 1, radius * 0.12, radius * 0.15, radius * 1.15);
+    bodyGradient.addColorStop(0, shade(color, 42));
+    bodyGradient.addColorStop(0.58, color);
+    bodyGradient.addColorStop(1, shade(color, -28));
+    sctx.fillStyle = bodyGradient;
     sctx.beginPath(); sctx.arc(0, 0, radius, 0, TAU); sctx.fill();
     sctx.strokeStyle = '#142018'; sctx.lineWidth = 2.2; sctx.stroke();
     sctx.fillStyle = 'rgba(255,255,255,0.22)';
@@ -2288,8 +2221,7 @@
     sctx.scale(radius / 17, radius / 17);
     drawFaceOn(sctx, 17, mood === 'attack', mood === 'defense', mood === 'panic' ? 0.1 : 1);
     sctx.restore();
-    playerSpriteCache.set(key, sprite);
-    return sprite;
+    return cacheSprite(playerSpriteCache, key, sprite, 256);
   }
 
   // -------------------------------------------------------------------------
@@ -2313,7 +2245,10 @@
       context.shadowColor = rarity.color;
       context.shadowBlur = 5 + rarityIndex * 2.2;
     }
-    const c = visual.color;
+    const c = context.createLinearGradient(-10, -12, 10, 12);
+    c.addColorStop(0, shade(visual.color, 38));
+    c.addColorStop(0.52, visual.color);
+    c.addColorStop(1, shade(visual.color, -28));
     const a = visual.accent;
     const circle = (cx, cy, r) => { context.beginPath(); context.arc(cx, cy, r, 0, TAU); context.fill(); };
     const strokeCircle = (cx, cy, r) => { context.beginPath(); context.arc(cx, cy, r, 0, TAU); context.stroke(); };
@@ -2629,7 +2564,7 @@
     const mood = hpRatio < 0.25 ? 'panic' : attacking ? 'attack' : defending ? 'defense' : 'idle';
     const bodySprite = playerBodySprite(player.color, mood);
     const spriteSize = radius * 4.0;
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = true;
     ctx.drawImage(bodySprite, -spriteSize / 2, -spriteSize / 2, spriteSize, spriteSize);
     ctx.restore();
     drawNameplate(player, renderX, renderY - radius - 20, hpRatio, isSelf);
@@ -2784,7 +2719,7 @@
         ctx.save();
         ctx.translate(segment.x - Math.sin(segment.angle || 0) * wave, segment.y + Math.cos(segment.angle || 0) * wave);
         ctx.rotate(segment.angle || 0);
-        ctx.imageSmoothingEnabled = false;
+        ctx.imageSmoothingEnabled = true;
         ctx.drawImage(sprite, -size / 2, -size / 2, size, size);
         ctx.restore();
       }
@@ -2802,7 +2737,7 @@
         const sq = Math.sin(time * 8 + phase * 7) * (isMoving ? 0.13 : 0.05);
         ctx.scale(1 + sq, 1 - sq);
       }
-      ctx.imageSmoothingEnabled = false;
+      ctx.imageSmoothingEnabled = true;
       ctx.drawImage(sprite, -size / 2, -size / 2, size, size);
       if (flyShape) {
         for (const side of [-1, 1]) {
@@ -2891,7 +2826,10 @@
   }
 
   function drawMobShape(context, shape, visual, mob, r, time) {
-    const c = visual.color;
+    const c = context.createLinearGradient(-r * 0.75, -r, r * 0.8, r);
+    c.addColorStop(0, shade(visual.color, 38));
+    c.addColorStop(0.5, visual.color);
+    c.addColorStop(1, shade(visual.color, -34));
     const a = visual.accent;
     const ink = '#142018';
     context.lineWidth = 1.6;
@@ -3377,7 +3315,7 @@
     minimapCtx.clearRect(0, 0, size, size);
     if (!state.minimapCache) buildMinimapCache();
     minimapCtx.save();
-    minimapCtx.imageSmoothingEnabled = false;
+    minimapCtx.imageSmoothingEnabled = true;
     minimapCtx.drawImage(state.minimapCache, 0, 0, size, size);
     minimapCtx.restore();
     minimapCtx.strokeStyle = 'rgba(9,17,11,0.45)';
@@ -3609,7 +3547,7 @@
   // -------------------------------------------------------------------------
   function render(now, dt) {
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = true;
     ctx.clearRect(0, 0, state.view.width, state.view.height);
     if (!state.joined) return;
     const bounds = viewBounds(150);
