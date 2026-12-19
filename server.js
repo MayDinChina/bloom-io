@@ -3135,7 +3135,7 @@ function createBots() {
         id: nextId('b'),
         socketId: null,
         isBot: true,
-        simulationPhase: serial & 1,
+        simulationPhase: serial % 3,
         name: BOT_NAMES[(serial - 1) % BOT_NAMES.length] + '-' + serial,
         color: pick(['#f4a6c1', '#ffe65d', '#7eef6d', '#6fdcff', '#c98cff', '#ff8a63']),
         x: clamp(biome.center.x + Math.cos(angle) * dist, 160, B.WORLD.SIZE - 160),
@@ -3279,7 +3279,7 @@ function updateBot(bot, dt) {
 }
 
 function shouldStepBotThisTick(bot) {
-  return ((tickNumber + bot.simulationPhase) & 1) === 0;
+  return (tickNumber + bot.simulationPhase) % 3 === 0;
 }
 
 function botsSeekHumanSquads() {
@@ -3429,14 +3429,14 @@ function tick() {
   tickNumber++;
   alivePlayersCache = [...players.values()];
   for (const player of players.values()) {
-    if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, DT * 2);
+    if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, DT * 3);
   }
   botSquadAccumulator += DT;
   if (botSquadAccumulator >= 3) { botSquadAccumulator = 0; botsSeekHumanSquads(); }
   let phaseStart = performance.now();
   for (const player of players.values()) {
     if (player.isBot && !shouldStepBotThisTick(player)) continue;
-    updatePlayer(player, player.isBot ? DT * 2 : DT);
+    updatePlayer(player, player.isBot ? DT * 3 : DT);
   }
   updateSummons(DT);
   perfTotals.players += performance.now() - phaseStart;

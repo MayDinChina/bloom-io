@@ -22,6 +22,8 @@
   const GROUND_CHUNK_TILES = 4;
   const GROUND_CHUNK_SIZE = B.WORLD.TILE * GROUND_CHUNK_TILES;
   const GROUND_CHUNK_CACHE_LIMIT = 128;
+  const MINIMAP_REFRESH_MS = 100;
+  let lastMinimapRender = -Infinity;
 
   const state = {
     connected: false,
@@ -3620,7 +3622,10 @@
       ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, state.view.width, state.view.height);
     }
-    drawMinimap(time);
+    if (now - lastMinimapRender >= MINIMAP_REFRESH_MS) {
+      drawMinimap(time);
+      lastMinimapRender = now;
+    }
   }
 
   // -------------------------------------------------------------------------
