@@ -1347,7 +1347,7 @@ function spawnLoot(mob, killer) {
   }
   let drops = (mob.def.drops || []).filter(id => B.PETAL_BY_ID[id]);
   if (!drops.length) drops = B.PETALS.filter(p => p.biome === mob.def.biome).map(p => p.id);
-  if (!drops.length) drops = Object.keys(B.PETAL_BY_ID);
+  if (!drops.length) drops = B.PETALS.map(p => p.id);
   // Every biome also drops its own petal family, so travelling the world fills
   // your backpack with that biome's petals - not just the Garden set.
   const biomeFamily = B.PETALS.filter(p => p.biome === mob.def.biome).map(p => p.id);
@@ -3582,7 +3582,7 @@ function createBots() {
         id: nextId('b'),
         socketId: null,
         isBot: true,
-        simulationPhase: serial % 6,
+        simulationPhase: serial % B.SPAWNING.BOT_FAR_UPDATE_TICKS,
         name: BOT_NAMES[(serial - 1) % BOT_NAMES.length] + '-' + serial,
         color: pick(['#f4a6c1', '#ffe65d', '#7eef6d', '#6fdcff', '#c98cff', '#ff8a63']),
         x: clamp(homePoint.x, 160, B.WORLD.SIZE - 160),
@@ -3744,7 +3744,7 @@ function shouldStepBotThisTick(bot) {
   const humans = aliveHumansCache;
   if (!humans.length) {
     bot._farFromHuman = true;
-    return (tickNumber + bot.simulationPhase) % 6 === 0;
+    return (tickNumber + bot.simulationPhase) % B.SPAWNING.BOT_FAR_UPDATE_TICKS === 0;
   }
   if (bot._farTick !== tickNumber) {
     bot._farTick = tickNumber;
@@ -3755,12 +3755,12 @@ function shouldStepBotThisTick(bot) {
     }
     bot._farFromHuman = md2 > 2600 * 2600;
   }
-  const period = bot._farFromHuman ? 6 : 3;
+  const period = bot._farFromHuman ? B.SPAWNING.BOT_FAR_UPDATE_TICKS : B.SPAWNING.BOT_NEAR_UPDATE_TICKS;
   return (tickNumber + bot.simulationPhase) % period === 0;
 }
 
 function botStepDt(bot) {
-  return DT * (bot._farFromHuman ? 6 : 3);
+  return DT * (bot._farFromHuman ? B.SPAWNING.BOT_FAR_UPDATE_TICKS : B.SPAWNING.BOT_NEAR_UPDATE_TICKS);
 }
 
 function botsSeekHumanSquads() {
@@ -3896,7 +3896,7 @@ function updateSpawners(dt) {
     }
     if (bots.length) {
       const start = botSpawnerCursor % bots.length;
-      const count = Math.min(20, bots.length);
+      const count = Math.min(B.SPAWNING.BOT_SPAWN_BATCH, bots.length);
       for (let i = 0; i < count; i++) spawnMobsNearPlayer(bots[(start + i) % bots.length]);
       botSpawnerCursor = (start + count) % bots.length;
     }
@@ -3953,25 +3953,25 @@ function tick() {
   phaseStart = performance.now();
   {
     for (const mob of mobs.values()) {
-      if (mob.dead) continue;
-      let far = false;
+      if (mob.dead || (!mob.boss && tickNumber < (mob._nextAIStepAt || 0))) continue;
+      let stepPeriod = 1;
       if (!mob.boss) {
-        // The spatial grid includes bots and humans. Mobs near an active
-        // player keep full-rate combat; distant ambient mobs use a staggered
-        // 6x step, avoiding per-frame AI/path work across the whole world.
+        // Player combat stays at 20 Hz. Ambient mobs near bots step at 6.7 Hz;
+        // mobs outside every player's pocket step at 1.7 Hz. Their timers use
+        // the accumulated dt so attacks and status effects keep correct time.
         const nearby = dynamicGrid.queryCircleRaw(mob.x, mob.y, 1500);
-        let active = false;
+        let nearBot = false;
+        let nearHuman = false;
         for (let i = 0; i < nearby.length; i++) {
           const player = nearby[i];
-          if (player._netType === 'player' && player.alive && dist2(mob.x, mob.y, player.x, player.y) <= 1500 * 1500) {
-            active = true;
-            break;
-          }
+          if (player._netType !== 'player' || !player.alive || dist2(mob.x, mob.y, player.x, player.y) > 1500 * 1500) continue;
+          if (player.isBot) nearBot = true;
+          else { nearHuman = true; break; }
         }
-        far = !active;
+        if (!nearHuman) stepPeriod = nearBot ? B.SPAWNING.BOT_NEAR_UPDATE_TICKS : B.SPAWNING.BOT_FAR_UPDATE_TICKS;
+        mob._nextAIStepAt = tickNumber + stepPeriod;
       }
-      if (far && ((tickNumber + (mob.serial || 0)) % 6 !== 0)) continue;
-      updateMobAI(mob, far ? DT * 6 : DT);
+      updateMobAI(mob, DT * stepPeriod);
     }
   }
   perfTotals.mobAI += performance.now() - phaseStart;

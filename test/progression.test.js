@@ -86,6 +86,7 @@ test('petal expansion retires palette-only discovery variants while preserving s
   assert.equal(new Set(B.EXTRA_PETALS.map(p => p.effects[0].type)).size, 10);
   assert.equal(new Set(B.EXTRA_PETALS.map(p => p.visual.motif)).size, 10);
   assert.ok(B.LEGACY_EXTRA_PETALS.every(p => B.PETAL_BY_ID[p.id] === p));
+  assert.ok(B.LEGACY_EXTRA_PETALS.every(p => B.getPetalStats(p.id, 0)));
   assert.equal(B.EXTRA_PETALS.filter(p => p.visual.motif).length, 300);
 });
 
@@ -124,5 +125,15 @@ test('zone mob picks match biome, rarity band, and special roster', () => {
 
 test('all biome bot assignments retain exact-count zone coverage', () => {
   assert.equal(B.SPAWNING.BOT_COUNT_PER_BIOME, 10);
+  assert.equal(B.SPAWNING.BOT_FAR_UPDATE_TICKS, 12);
+  assert.equal(B.SPAWNING.BOT_SPAWN_BATCH, 8);
   assert.deepEqual(new Set(B.BOT_ZONE_CYCLE), new Set(['starter', 'medium', 'mythic', 'ultra', 'special']));
+  for (const biome of B.BIOME_LIST) {
+    const base = 1 + biome.difficulty * 2;
+    const starterMax = base + 2;
+    const mythicMin = base + B.BOT_ZONE_LEVEL_BONUS.mythic;
+    const mythicMax = mythicMin + 2;
+    assert.ok(B.isSquadLevelCompatible(starterMax, mythicMin));
+    assert.ok(B.isSquadLevelCompatible(base, mythicMax));
+  }
 });
