@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const http = require('http');
 const express = require('express');
 const { Server } = require('socket.io');
+const { monitorEventLoopDelay } = require('perf_hooks');
 const B = require('./shared/constants');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -54,6 +55,14 @@ app.get('/health', (_req, res) => {
       samples: tickSamples.length,
       p95: tickSamples.length ? +tickSamples[Math.min(tickSamples.length - 1, Math.ceil(tickSamples.length * 0.95) - 1)].toFixed(2) : 0,
       max: tickSamples.length ? +tickSamples[tickSamples.length - 1].toFixed(2) : 0
+    },
+    eventLoopDelayMs: {
+      p95: +(eventLoopDelay.percentile(95) / 1e6).toFixed(2),
+      max: +(eventLoopDelay.max / 1e6).toFixed(2)
+    },
+    memoryMiB: {
+      heapUsed: +(process.memoryUsage().heapUsed / 1048576).toFixed(1),
+      rss: +(process.memoryUsage().rss / 1048576).toFixed(1)
     },
     perfMsPerTick: {
       players: +(p.players / n).toFixed(2), mobAI: +(p.mobAI / n).toFixed(2),
@@ -524,6 +533,8 @@ const perfTotals = { ticks: 0, players: 0, mobAI: 0, separate: 0, spawners: 0, c
 const recentTickDurations = new Float32Array(400);
 let recentTickDurationCount = 0;
 let recentTickDurationCursor = 0;
+const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+eventLoopDelay.enable();
 
 function nextId(prefix) { return prefix + (nextEntity++); }
 function randomRange(min, max) { return min + Math.random() * (max - min); }
