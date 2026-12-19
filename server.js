@@ -17,6 +17,7 @@ const B = require('./shared/constants');
 const PORT = Number(process.env.PORT) || 3000;
 const TICK_MS = 1000 / B.WORLD.TICK_RATE;
 const DT = 1 / B.WORLD.TICK_RATE;
+const SNAPSHOT_RATE = 20;
 const app = express();
 const httpServer = http.createServer(app);
 const io = new Server(httpServer, {
@@ -294,6 +295,7 @@ function applySaveData(player, save) {
 let nextEntity = 1;
 let worldTime = 0;
 let tickNumber = 0;
+let snapshotAccumulator = 0;
 let nextSquadCode = 1;
 let nextBossAt = 28;
 let nextSuperAt = 50;
@@ -3448,9 +3450,13 @@ function tick() {
   perfTotals.projectilesEffects += performance.now() - phaseStart;
   rebuildDynamicGrid();
   if (combatEvents.length > 120) combatEvents.splice(0, combatEvents.length - 120);
-  phaseStart = performance.now();
-  emitSnapshots();
-  perfTotals.snapshots += performance.now() - phaseStart;
+  snapshotAccumulator += SNAPSHOT_RATE;
+  if (snapshotAccumulator >= B.WORLD.TICK_RATE) {
+    snapshotAccumulator -= B.WORLD.TICK_RATE;
+    phaseStart = performance.now();
+    emitSnapshots();
+    perfTotals.snapshots += performance.now() - phaseStart;
+  }
 
   perfTotals.ticks++;
   perfTotals.total += performance.now() - tickStart;
