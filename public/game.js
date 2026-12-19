@@ -17,6 +17,11 @@
     : io();
   const TAU = Math.PI * 2;
   const DPR = 1;
+  // Backing-store scale for the main canvas, adapted at runtime (see frame):
+  // on weak hardware/software raster the canvas renders at a lower-internal
+  // resolution and the browser upscales it, trading a little sharpness for
+  // a locked 60fps. Starts at 1 (CSS pixels, already perf-friendly).
+  let renderScale = 1;
   const isTouchDevice = navigator.maxTouchPoints > 0 || window.matchMedia('(pointer: coarse)').matches;
   const worldStatics = B.generateWorldStatics(B.STATIC_WORLD_SEED);
   const groundChunkCache = new Map();
@@ -245,6 +250,11 @@
   // allocating a fresh deep copy every frame. At 60fps with ~150 entities the
   // old allocating version churned thousands of objects/sec and GC hitches
   // were a major source of frame drops.
+  // The delay adapts to snapshot arrival gaps (see the snapshot handler): on
+  // a healthy 20Hz stream it stays at the 90ms floor, but if snapshots run
+  // late it grows so interpolation never starves and entities freeze.
+  let interpDelayMs = B.VIEW.INTERPOLATION_DELAY;
+  let snapshotGapEma = 0;
   class EntityInterpolator {
     constructor(ttl) { this.ttl = ttl; this.entities = new Map(); this.renderList = []; }
     ingest(list, now) {
@@ -263,13 +273,37 @@
     sample(entry, now) {
       const samples = entry.samples;
       if (!samples.length) return null;
-      const target = now - B.VIEW.INTERPOLATION_DELAY;
+      const target = now - interpDelayMs;
       const lastIndex = samples.length - 1;
       let aData, bData, t;
       if (target <= samples[0].time || lastIndex === 0) {
         aData = bData = samples[0].data; t = 0;
       } else if (target >= samples[lastIndex].time) {
-        aData = bData = samples[lastIndex].data; t = 0;
+        // Past the newest snapshot (the stream is running late): dead-reckon
+        // along the entity's velocity for up to 180ms so it keeps gliding
+        // instead of freezing in place until the next snapshot lands.
+        const data = samples[lastIndex].data;
+        const render = writeInterpolated(entry.render, data, data, 0);
+        const overSec = Math.min((target - samples[lastIndex].time) / 1000, 0.18);
+        if (overSec > 0 && typeof data.x === 'number' && typeof data.y === 'number') {
+          let vx = typeof data.vx === 'number' ? data.vx : 0;
+          let vy = typeof data.vy === 'number' ? data.vy : 0;
+          if (!vx && !vy && lastIndex > 0) {
+            const prev = samples[lastIndex - 1].data;
+            const spanSec = Math.max(0.001, (samples[lastIndex].time - samples[lastIndex - 1].time) / 1000);
+            if (typeof prev.x === 'number' && typeof prev.y === 'number') {
+              vx = (data.x - prev.x) / spanSec;
+              vy = (data.y - prev.y) / spanSec;
+            }
+          }
+          const dx = vx * overSec, dy = vy * overSec;
+          if (dx || dy) {
+            render.x += dx; render.y += dy;
+            if (Array.isArray(render.petals)) for (const p of render.petals) if (p) { p.x += dx; p.y += dy; }
+            if (Array.isArray(render.segments)) for (const s of render.segments) if (s) { s.x += dx; s.y += dy; }
+          }
+        }
+        return render;
       } else {
         let i = 0;
         while (i < lastIndex && samples[i + 1].time < target) i++;
@@ -430,6 +464,11 @@
 
   socket.on('snapshot', snapshot => {
     const now = performance.now();
+    if (state.lastSnapshotAt) {
+      const gap = now - state.lastSnapshotAt;
+      snapshotGapEma = snapshotGapEma ? snapshotGapEma * 0.85 + gap * 0.15 : gap;
+      interpDelayMs = clamp(Math.round(snapshotGapEma * 1.7), B.VIEW.INTERPOLATION_DELAY, 210);
+    }
     state.lastSnapshotAt = now;
     state.self = snapshot.self;
     state.squadmates = snapshot.squadmates || [];
@@ -1574,14 +1613,58 @@
   function resize() {
     state.view.width = window.innerWidth;
     state.view.height = window.innerHeight;
-    canvas.width = Math.round(state.view.width * DPR);
-    canvas.height = Math.round(state.view.height * DPR);
+    canvas.width = Math.round(state.view.width * renderScale);
+    canvas.height = Math.round(state.view.height * renderScale);
     canvas.style.width = state.view.width + 'px';
     canvas.style.height = state.view.height + 'px';
     minimap.width = Math.round(190 * DPR);
     minimap.height = Math.round(190 * DPR);
     minimapCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
     if (state.joined) socket.emit('viewport', { w: state.view.width, h: state.view.height });
+  }
+
+  // Your own petals used to be drawn straight from the latest snapshot, so
+  // their orbit visibly stepped at snapshot rate (and juddered badly when
+  // snapshots ran late). They now glide through smoothed positions keyed by
+  // petal uid, like the body does through selfRender.
+  const selfPetalRender = new Map();
+  let selfPetalRenderList = [];
+
+  function updateSelfPetals(dt) {
+    const petals = state.self && state.self.petals;
+    if (!petals) { selfPetalRender.clear(); selfPetalRenderList = []; return; }
+    const seen = new Set();
+    const list = selfPetalRenderList;
+    list.length = 0;
+    for (const petal of petals) {
+      if (!petal || !petal.uid) continue;
+      seen.add(petal.uid);
+      let entry = selfPetalRender.get(petal.uid);
+      if (!entry) {
+        entry = { uid: petal.uid, x: petal.x, y: petal.y, angle: petal.angle || 0 };
+        selfPetalRender.set(petal.uid, entry);
+      }
+      const dx = petal.x - entry.x;
+      const dy = petal.y - entry.y;
+      if (dx * dx + dy * dy > 320 * 320) {
+        entry.x = petal.x; entry.y = petal.y; entry.angle = petal.angle || 0;
+      } else {
+        entry.x = expLerp(entry.x, petal.x, 20, dt);
+        entry.y = expLerp(entry.y, petal.y, 20, dt);
+        entry.angle = lerpAngle(entry.angle, petal.angle || 0, 1 - Math.exp(-20 * dt));
+      }
+      entry.petalId = petal.petalId;
+      entry.rarity = petal.rarity;
+      entry.hp = petal.hp;
+      entry.maxHp = petal.maxHp;
+      entry.radius = petal.radius;
+      entry.grainCount = petal.grainCount;
+      entry.broken = petal.broken;
+      list.push(entry);
+    }
+    for (const uid of selfPetalRender.keys()) {
+      if (!seen.has(uid)) selfPetalRender.delete(uid);
+    }
   }
 
   function updateSelfRender(dt) {
@@ -1591,6 +1674,8 @@
         x: state.self.x, y: state.self.y, angle: state.self.angle,
         hp: state.self.hp, maxHp: state.self.maxHp, shield: state.self.shield
       };
+      selfPetalRender.clear();
+      updateSelfPetals(dt);
       return;
     }
     const target = state.self;
@@ -1607,6 +1692,7 @@
     state.selfRender.hp = expLerp(state.selfRender.hp, target.hp, 14, dt);
     state.selfRender.maxHp = target.maxHp;
     state.selfRender.shield = expLerp(state.selfRender.shield, target.shield, 14, dt);
+    updateSelfPetals(dt);
   }
 
   function targetZoom() {
@@ -2720,7 +2806,12 @@
     const renderY = isSelf && state.selfRender ? state.selfRender.y : player.y;
     const offsetX = isSelf && self ? renderX - self.x : 0;
     const offsetY = isSelf && self ? renderY - self.y : 0;
-    drawPlayerPetals(player, offsetX, offsetY);
+    if (isSelf && selfPetalRenderList.length) {
+      // Smoothed self petals already track the smoothed body in world space.
+      drawPlayerPetals(player, 0, 0, selfPetalRenderList);
+    } else {
+      drawPlayerPetals(player, offsetX, offsetY);
+    }
     ctx.save();
     const bobPhase = entityNumId(player.id) % 97;
     ctx.translate(renderX, renderY + Math.sin(performance.now() / 420 + bobPhase) * 1.1);
@@ -2751,9 +2842,10 @@
     drawNameplate(player, renderX, renderY - radius - 20, hpRatio, isSelf);
   }
 
-  function drawPlayerPetals(player, offsetX, offsetY) {
-    if (!player.petals) return;
-    for (const petal of player.petals) {
+  function drawPlayerPetals(player, offsetX, offsetY, petalsOverride) {
+    const petals = petalsOverride || player.petals;
+    if (!petals) return;
+    for (const petal of petals) {
       if (!petal || petal.hp <= 0) continue;
       const def = B.PETAL_BY_ID[petal.petalId];
       if (!def) continue;
@@ -3912,7 +4004,7 @@
   // Render orchestration
   // -------------------------------------------------------------------------
   function render(now, dt) {
-    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.clearRect(0, 0, state.view.width, state.view.height);
     if (!state.joined) return;
@@ -3978,9 +4070,25 @@
   // -------------------------------------------------------------------------
   let lastFrame = performance.now();
   let lastHotbarRefresh = 0;
+  let frameTimeEmaMs = 16.7;
+  let scaleCheckCounter = 0;
+  function adaptRenderScale(rawDtMs) {
+    frameTimeEmaMs = frameTimeEmaMs * 0.94 + rawDtMs * 0.06;
+    if (++scaleCheckCounter < 90) return;
+    scaleCheckCounter = 0;
+    if (frameTimeEmaMs > 19.5 && renderScale > 0.55) {
+      renderScale = Math.max(0.55, Math.round((renderScale - 0.15) * 100) / 100);
+      resize();
+    } else if (frameTimeEmaMs < 12 && renderScale < 1) {
+      renderScale = Math.min(1, Math.round((renderScale + 0.1) * 100) / 100);
+      resize();
+    }
+  }
   function frame(now) {
-    const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+    const rawDtMs = Math.max(0, now - lastFrame);
+    const dt = Math.min(0.05, rawDtMs / 1000);
     lastFrame = now;
+    if (state.joined) adaptRenderScale(rawDtMs);
     if (state.joined) {
       updateSelfRender(dt);
       updateCamera(dt);
@@ -4015,7 +4123,7 @@
     });
     $('password-field').classList.toggle('hidden', mode === 'guest');
     $('auth-hint').textContent = mode === 'signup'
-      ? 'Create an account: progress auto-saves on this server. Render may clear saves when its free server restarts.'
+      ? 'Create an account: progress auto-saves on the server and loads on any device.'
       : 'Welcome back: your saved progress loads automatically.';
     $('play-button').textContent = mode === 'login' ? 'LOG IN' : mode === 'signup' ? 'SIGN UP & PLAY' : 'PLAY';
   }
@@ -4225,7 +4333,7 @@
   renderHotbar();
   renderLeaderboard();
   if (new URLSearchParams(window.location.search).has('debug')) {
-    window.__BLOOM_DEBUG__ = { state, socket, interpolators, drawPetalAt, drawMobShape, constants: B };
+    window.__BLOOM_DEBUG__ = { state, socket, interpolators, drawPetalAt, drawMobShape, constants: B, getRenderScale: () => renderScale, getInterpDelayMs: () => interpDelayMs };
   }
   requestAnimationFrame(frame);
 

@@ -46,12 +46,20 @@ app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.h
 
 const SPATIAL_QUERY_CACHE_LIMIT = 256;
 
+// Numeric cell keys (cx * 8192 + cy is unique for any cell coords with
+// cy in [0, 8192), which covers the whole world) avoid building a string
+// per cell per insert/query. De-duplication in queryRect uses a packed
+// stamp on the entity instead of allocating a Map per query.
+let spatialGridUid = 0;
+
 class SpatialGrid {
   constructor(cellSize, cacheQueries) {
     this.cellSize = cellSize;
     this.cells = new Map();
     this.rectQueryCache = cacheQueries ? new Map() : null;
     this.rawQueryCache = cacheQueries ? new Map() : null;
+    this._uid = ++spatialGridUid;
+    this._stampCounter = 0;
   }
 
   clear() {
@@ -64,10 +72,9 @@ class SpatialGrid {
     if (this.rawQueryCache) this.rawQueryCache.clear();
   }
 
-  key(cx, cy) { return cx + ',' + cy; }
-
+  // NOTE: inserts do not invalidate query caches. Callers rebuild via
+  // clear() (which invalidates once) and only query after rebuilding.
   insertAABB(entity, minX, minY, maxX, maxY) {
-    this.invalidateQueryCaches();
     const size = this.cellSize;
     const x0 = Math.floor(minX / size);
     const x1 = Math.floor(maxX / size);
@@ -75,7 +82,7 @@ class SpatialGrid {
     const y1 = Math.floor(maxY / size);
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
-        const k = this.key(cx, cy);
+        const k = cx * 8192 + cy;
         let cell = this.cells.get(k);
         if (!cell) { cell = []; this.cells.set(k, cell); }
         cell.push(entity);
@@ -94,22 +101,26 @@ class SpatialGrid {
     const x1 = Math.floor((x + w) / size);
     const y0 = Math.floor(y / size);
     const y1 = Math.floor((y + h) / size);
-    const cacheKey = x0 + ',' + y0 + ',' + x1 + ',' + y1;
+    let cacheKey = 0;
     if (this.rectQueryCache) {
+      cacheKey = ((x0 * 8192 + y0) * 8192 + x1) * 8192 + y1;
       const cached = this.rectQueryCache.get(cacheKey);
       if (cached) return cached;
     }
-    const found = new Map();
+    const stamp = this._uid * 4294967296 + (++this._stampCounter);
+    const result = [];
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
-        const cell = this.cells.get(this.key(cx, cy));
+        const cell = this.cells.get(cx * 8192 + cy);
         if (!cell) continue;
-        for (const entity of cell) {
-          if (!found.has(entity.id)) found.set(entity.id, entity);
+        for (let i = 0; i < cell.length; i++) {
+          const entity = cell[i];
+          if (entity._gridStamp === stamp) continue;
+          entity._gridStamp = stamp;
+          result.push(entity);
         }
       }
     }
-    const result = [...found.values()];
     if (this.rectQueryCache && this.rectQueryCache.size < SPATIAL_QUERY_CACHE_LIMIT) {
       this.rectQueryCache.set(cacheKey, result);
     }
@@ -117,6 +128,33 @@ class SpatialGrid {
   }
 
   queryCircle(x, y, r) { return this.queryRect(x - r, y - r, r * 2, r * 2); }
+
+  // Zero-allocation variant: fills a caller-owned scratch array. Bypasses
+  // the result cache (copies cached results when present).
+  queryCircleRawInto(out, x, y, r) {
+    out.length = 0;
+    const size = this.cellSize;
+    const x0 = Math.floor((x - r) / size);
+    const x1 = Math.floor((x + r) / size);
+    const y0 = Math.floor((y - r) / size);
+    const y1 = Math.floor((y + r) / size);
+    if (this.rawQueryCache) {
+      const cacheKey = ((x0 * 8192 + y0) * 8192 + x1) * 8192 + y1;
+      const cached = this.rawQueryCache.get(cacheKey);
+      if (cached) {
+        for (let i = 0; i < cached.length; i++) out.push(cached[i]);
+        return out;
+      }
+    }
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const cell = this.cells.get(cx * 8192 + cy);
+        if (!cell) continue;
+        for (let i = 0; i < cell.length; i++) out.push(cell[i]);
+      }
+    }
+    return out;
+  }
 
   // Fast path without de-duplication (entities spanning cells may repeat).
   // Callers guard themselves via cooldowns / hit sets / nearest checks.
@@ -126,15 +164,16 @@ class SpatialGrid {
     const x1 = Math.floor((x + r) / size);
     const y0 = Math.floor((y - r) / size);
     const y1 = Math.floor((y + r) / size);
-    const cacheKey = x0 + ',' + y0 + ',' + x1 + ',' + y1;
+    let cacheKey = 0;
     if (this.rawQueryCache) {
+      cacheKey = ((x0 * 8192 + y0) * 8192 + x1) * 8192 + y1;
       const cached = this.rawQueryCache.get(cacheKey);
       if (cached) return cached;
     }
     const out = [];
     for (let cx = x0; cx <= x1; cx++) {
       for (let cy = y0; cy <= y1; cy++) {
-        const cell = this.cells.get(cx + ',' + cy);
+        const cell = this.cells.get(cx * 8192 + cy);
         if (!cell) continue;
         for (let i = 0; i < cell.length; i++) out.push(cell[i]);
       }
@@ -165,13 +204,39 @@ const pickupPlayerGrid = new SpatialGrid(420);
 
 // ---------------------------------------------------------------------------
 // Accounts: signup / login with salted password hashes and saved progress.
-// Accounts live in data/accounts.json; guests play without saving.
+// Stored in Postgres when DATABASE_URL is set, else data/accounts.json;
+// guests play without saving.
 // ---------------------------------------------------------------------------
 
 const DATA_DIR = path.join(__dirname, 'data');
 const ACCOUNTS_FILE = process.env.BLOOM_DATA_FILE || path.join(DATA_DIR, 'accounts.json');
 
-function loadAccounts() {
+// Account storage backend: when DATABASE_URL is set (see README — a free
+// Postgres like Neon/Supabase works), accounts persist in that database and
+// survive Render restarts/redeploys. Without it, accounts live in the local
+// data/accounts.json file (fine for local dev; Render's free disk is
+// ephemeral, so file saves there do not survive a restart).
+const DATABASE_URL = process.env.DATABASE_URL || '';
+let dbPool = null;
+if (DATABASE_URL) {
+  try {
+    const { Pool } = require('pg');
+    const isLocalDb = /@(localhost|127\.0\.0\.1)[:/]/.test(DATABASE_URL);
+    dbPool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: isLocalDb ? false : { rejectUnauthorized: false },
+      max: 4,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 5000
+    });
+    dbPool.on('error', err => console.error('Account DB pool error:', err.message));
+  } catch (err) {
+    console.error('DATABASE_URL is set but the pg driver is unavailable; falling back to file storage:', err.message);
+    dbPool = null;
+  }
+}
+
+function loadAccountsFromFile() {
   try {
     const parsed = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || !parsed.byName || typeof parsed.byName !== 'object' || Array.isArray(parsed.byName)) {
@@ -184,11 +249,12 @@ function loadAccounts() {
   }
 }
 
-const accounts = loadAccounts();
+const accounts = { byName: {} };
+let accountsReady = Promise.resolve();
 
 // One-time migration (save v1 -> v2): remove the free starter Blade samples that
 // older saves were given at signup. Blades looted/crafted later are unaffected.
-(function migrateStarterBladeSamples() {
+function migrateStarterBladeSamples() {
   const sampleIds = new Set([
     'groveblade', 'solarblade', 'frostblade', 'tideblade',
     'emberblade', 'voidblade', 'crystalblade', 'lunarblade'
@@ -204,10 +270,87 @@ const accounts = loadAccounts();
     data.v = 2;
     changed = true;
   }
-  if (changed && !flushAccounts()) throw new Error('Unable to write migrated account saves.');
-})();
+  return changed;
+}
+
+if (dbPool) {
+  accountsReady = (async () => {
+    try {
+      await dbPool.query(`CREATE TABLE IF NOT EXISTS bloom_accounts (
+        name_lower TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        pass_hash TEXT NOT NULL,
+        token TEXT NOT NULL,
+        data JSONB,
+        created_at BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL DEFAULT 0
+      )`);
+      const res = await dbPool.query('SELECT name_lower, name, salt, pass_hash, token, data, created_at, updated_at FROM bloom_accounts');
+      for (const row of res.rows) {
+        accounts.byName[row.name_lower] = {
+          name: row.name,
+          salt: row.salt,
+          hash: row.pass_hash,
+          token: row.token,
+          data: row.data || null,
+          onlineSocketId: null,
+          createdAt: Number(row.created_at) || 0,
+          updatedAt: Number(row.updated_at) || 0
+        };
+      }
+      console.log('Loaded ' + res.rows.length + ' accounts from database.');
+    } catch (err) {
+      console.error('Failed to load accounts from database; falling back to file storage:', err.message);
+      dbPool = null;
+      Object.assign(accounts.byName, loadAccountsFromFile().byName);
+    }
+    if (migrateStarterBladeSamples()) flushAccounts();
+  })();
+} else {
+  Object.assign(accounts.byName, loadAccountsFromFile().byName);
+  if (migrateStarterBladeSamples() && !flushAccounts()) throw new Error('Unable to write migrated account saves.');
+}
+
+let dbFlushTimer = null;
+let dbWriteInFlight = false;
+
+async function writeAccountsToDb() {
+  for (const [key, acct] of Object.entries(accounts.byName)) {
+    await dbPool.query(
+      `INSERT INTO bloom_accounts (name_lower, name, salt, pass_hash, token, data, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (name_lower) DO UPDATE SET
+         name = EXCLUDED.name, salt = EXCLUDED.salt, pass_hash = EXCLUDED.pass_hash,
+         token = EXCLUDED.token, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+      [key, acct.name, acct.salt, acct.hash, acct.token,
+       acct.data ? JSON.stringify(acct.data) : null,
+       acct.createdAt || 0, acct.updatedAt || Date.now()]);
+  }
+}
+
+function scheduleDbFlush() {
+  if (dbFlushTimer) return;
+  dbFlushTimer = setTimeout(async () => {
+    dbFlushTimer = null;
+    if (!dbPool) return;
+    if (dbWriteInFlight) { scheduleDbFlush(); return; }
+    dbWriteInFlight = true;
+    try {
+      await writeAccountsToDb();
+    } catch (err) {
+      console.error('Failed to save accounts to database:', err.message);
+    }
+    dbWriteInFlight = false;
+  }, 500);
+  if (typeof dbFlushTimer.unref === 'function') dbFlushTimer.unref();
+}
 
 function flushAccounts() {
+  if (dbPool) {
+    scheduleDbFlush();
+    return true;
+  }
   try {
     fs.mkdirSync(path.dirname(ACCOUNTS_FILE), { recursive: true });
     const tempFile = ACCOUNTS_FILE + '.tmp';
@@ -220,8 +363,15 @@ function flushAccounts() {
   }
 }
 
+// Async PBKDF2: the sync version blocked the whole tick loop for hundreds of
+// ms per login on a throttled CPU.
 function hashPassword(password, salt) {
-  return crypto.pbkdf2Sync(String(password), salt, 120000, 64, 'sha512').toString('hex');
+  return new Promise((resolve, reject) => {
+    crypto.pbkdf2(String(password), salt, 120000, 64, 'sha512', (err, key) => {
+      if (err) reject(err);
+      else resolve(key.toString('hex'));
+    });
+  });
 }
 
 function makeToken() { return crypto.randomBytes(24).toString('hex'); }
@@ -326,6 +476,7 @@ let botSquadAccumulator = 0;
 let bossList = [];
 let lastBossSpawn = 0;
 let alivePlayersCache = null;
+let aliveHumansCache = [];
 const perfTotals = { ticks: 0, players: 0, mobAI: 0, separate: 0, spawners: 0, collisions: 0, projectilesEffects: 0, snapshots: 0, total: 0 };
 
 function nextId(prefix) { return prefix + (nextEntity++); }
@@ -390,8 +541,10 @@ function resolveCircleRect(entity, radius, rect) {
   return true;
 }
 
+const staticCollisionScratch = [];
+
 function resolveStaticCollisions(entity, radius) {
-  const items = staticGrid.queryCircleRaw(entity.x, entity.y, radius + 2);
+  const items = staticGrid.queryCircleRawInto(staticCollisionScratch, entity.x, entity.y, radius + 2);
   for (const item of items) {
     if (item.kind === 'wall') resolveCircleRect(entity, radius, item);
   }
@@ -878,6 +1031,18 @@ function spawnMob(defId, x, y, rarityIndex, options = {}) {
 function nearestPlayer(x, y, range, includeDead = false) {
   let best = null;
   let bestD2 = range === Infinity ? Infinity : range * range;
+  // Finite ranges search the spatial grid (positions are at most one tick
+  // stale during the AI phases) instead of scanning every player.
+  if (!includeDead && Number.isFinite(range) && range <= 1000) {
+    const candidates = dynamicGrid.queryCircleRaw(x, y, range);
+    for (let i = 0; i < candidates.length; i++) {
+      const player = candidates[i];
+      if (player._netType !== 'player' || !player.alive) continue;
+      const d2 = dist2(x, y, player.x, player.y);
+      if (d2 < bestD2) { bestD2 = d2; best = player; }
+    }
+    return best;
+  }
   const list = alivePlayersCache || players.values();
   for (const player of list) {
     if (!includeDead && !player.alive) continue;
@@ -1060,7 +1225,8 @@ function spawnPickup(type, x, y, data) {
     rarityIndex: data.rarityIndex || 0,
     ownerId: data.ownerId || null,
     squadId: data.squadId || (owner ? owner.squadId : null),
-    spawnTime: worldTime
+    spawnTime: worldTime,
+    _phase: nextEntity & 1
   };
   pickups.set(pickup.id, pickup);
   return pickup;
@@ -3032,28 +3198,31 @@ function updateSummons(dt) {
 }
 
 function updatePickups(dt) {
-  const pickupList = [...pickups.values()];
-  if (!pickupList.length) return;
+  if (!pickups.size) return;
   pickupPlayerGrid.clear();
   let maxPickupRadius = 32;
-  const playerOrder = new Map();
+  let orderIndex = 0;
   for (const player of players.values()) {
     if (!player.alive) continue;
-    playerOrder.set(player, playerOrder.size);
+    player._pickupOrder = orderIndex++;
     pickupPlayerGrid.insert(player, player.x, player.y);
     maxPickupRadius = Math.max(maxPickupRadius, 70 * (player.mods.pickupMultiplier || 1));
   }
-  for (const pickup of pickupList) {
-    pickup.ttl -= dt;
+  const localDt = dt * 2;
+  for (const pickup of pickups.values()) {
+    // Half the pickups step each tick (with a doubled dt); loot drifting and
+    // magnet pulls are indistinguishable at this rate, at half the cost.
+    if ((tickNumber + (pickup._phase || 0)) % 2 !== 0) continue;
+    pickup.ttl -= localDt;
     if (pickup.ttl <= 0) { pickups.delete(pickup.id); continue; }
-    pickup.x += pickup.vx * dt;
-    pickup.y += pickup.vy * dt;
-    pickup.vx *= Math.max(0, 1 - dt * 4);
-    pickup.vy *= Math.max(0, 1 - dt * 4);
+    pickup.x += pickup.vx * localDt;
+    pickup.y += pickup.vy * localDt;
+    pickup.vx *= Math.max(0, 1 - localDt * 4);
+    pickup.vy *= Math.max(0, 1 - localDt * 4);
     let collected = false;
     const nearbyPlayers = pickupPlayerGrid.queryCircleRaw(pickup.x, pickup.y, maxPickupRadius);
     if (nearbyPlayers.length > 1) {
-      nearbyPlayers.sort((a, b) => playerOrder.get(a) - playerOrder.get(b));
+      nearbyPlayers.sort((a, b) => a._pickupOrder - b._pickupOrder);
     }
     for (const player of nearbyPlayers) {
       if (!canSeePickup(player, pickup)) continue;
@@ -3066,8 +3235,8 @@ function updatePickups(dt) {
       if (d2 < pickupRadius * pickupRadius) {
         const d = Math.max(1, Math.sqrt(d2));
         const pull = 360;
-        pickup.x += ((player.x - pickup.x) / d) * pull * dt;
-        pickup.y += ((player.y - pickup.y) / d) * pull * dt;
+        pickup.x += ((player.x - pickup.x) / d) * pull * localDt;
+        pickup.y += ((player.y - pickup.y) / d) * pull * localDt;
       }
       if (d2 < 32 * 32) {
         if (pickup.type === 'xp') {
@@ -3279,7 +3448,26 @@ function updateBot(bot, dt) {
 }
 
 function shouldStepBotThisTick(bot) {
-  return (tickNumber + bot.simulationPhase) % 3 === 0;
+  const humans = aliveHumansCache;
+  if (!humans.length) {
+    bot._farFromHuman = true;
+    return (tickNumber + bot.simulationPhase) % 6 === 0;
+  }
+  if (bot._farTick !== tickNumber) {
+    bot._farTick = tickNumber;
+    let md2 = Infinity;
+    for (const human of humans) {
+      const d2 = dist2(bot.x, bot.y, human.x, human.y);
+      if (d2 < md2) md2 = d2;
+    }
+    bot._farFromHuman = md2 > 2600 * 2600;
+  }
+  const period = bot._farFromHuman ? 6 : 3;
+  return (tickNumber + bot.simulationPhase) % period === 0;
+}
+
+function botStepDt(bot) {
+  return DT * (bot._farFromHuman ? 6 : 3);
 }
 
 function botsSeekHumanSquads() {
@@ -3329,15 +3517,25 @@ function mobHitboxRadius(mob) {
   return mob.radius * (mob.segments ? 0.62 : 0.85);
 }
 
+const separationGrid = new Map();
+const separationUsedCells = [];
+const separationUsedKeys = [];
+
 function separateMobs() {
+  // Separation corrections are positional nudges; running them every second
+  // tick is visually identical and halves this phase's cost.
+  if (tickNumber % 2 === 1) return;
   const cellSize = 96;
-  const grid = new Map();
-  const key = (cx, cy) => cx + ',' + cy;
+  const grid = separationGrid;
+  for (const cell of separationUsedCells) cell.length = 0;
+  separationUsedCells.length = 0;
+  separationUsedKeys.length = 0;
   for (const mob of mobs.values()) {
     if (mob.dead) continue;
-    const k = key(Math.floor(mob.x / cellSize), Math.floor(mob.y / cellSize));
+    const k = Math.floor(mob.x / cellSize) * 8192 + Math.floor(mob.y / cellSize);
     let cell = grid.get(k);
     if (!cell) { cell = []; grid.set(k, cell); }
+    if (!cell.length) { separationUsedCells.push(cell); separationUsedKeys.push(k); }
     cell.push(mob);
   }
   const pushed = new Set();
@@ -3362,20 +3560,21 @@ function separateMobs() {
     pushed.add(a);
     pushed.add(b);
   };
-  for (const [k, cell] of grid) {
-    const comma = k.indexOf(',');
-    const cx = Number(k.slice(0, comma));
-    const cy = Number(k.slice(comma + 1));
+  for (let ui = 0; ui < separationUsedCells.length; ui++) {
+    const cell = separationUsedCells[ui];
+    const k = separationUsedKeys[ui];
+    const cx = Math.floor(k / 8192);
+    const cy = k - cx * 8192;
     for (let i = 0; i < cell.length; i++) {
       for (let j = i + 1; j < cell.length; j++) pushPair(cell[i], cell[j]);
     }
-    const right = grid.get(key(cx + 1, cy));
+    const right = grid.get((cx + 1) * 8192 + cy);
     if (right) for (const a of cell) for (const b of right) pushPair(a, b);
-    const below = grid.get(key(cx, cy + 1));
+    const below = grid.get(cx * 8192 + cy + 1);
     if (below) for (const a of cell) for (const b of below) pushPair(a, b);
-    const belowRight = grid.get(key(cx + 1, cy + 1));
+    const belowRight = grid.get((cx + 1) * 8192 + cy + 1);
     if (belowRight) for (const a of cell) for (const b of belowRight) pushPair(a, b);
-    const belowLeft = grid.get(key(cx - 1, cy + 1));
+    const belowLeft = grid.get((cx - 1) * 8192 + cy + 1);
     if (belowLeft) for (const a of cell) for (const b of belowLeft) pushPair(a, b);
   }
   for (const mob of pushed) resolveStaticCollisions(mob, mob.radius * (mob.segments ? 0.4 : 0.55));
@@ -3428,22 +3627,23 @@ function tick() {
   worldTime += DT;
   tickNumber++;
   alivePlayersCache = [...players.values()];
+  aliveHumansCache = alivePlayersCache.filter(p => !p.isBot && p.alive);
   for (const player of players.values()) {
-    if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, DT * 3);
+    if (player.isBot && shouldStepBotThisTick(player)) updateBot(player, botStepDt(player));
   }
   botSquadAccumulator += DT;
   if (botSquadAccumulator >= 3) { botSquadAccumulator = 0; botsSeekHumanSquads(); }
   let phaseStart = performance.now();
   for (const player of players.values()) {
     if (player.isBot && !shouldStepBotThisTick(player)) continue;
-    updatePlayer(player, player.isBot ? DT * 3 : DT);
+    updatePlayer(player, player.isBot ? botStepDt(player) : DT);
   }
   updateSummons(DT);
   perfTotals.players += performance.now() - phaseStart;
   phaseStart = performance.now();
   {
-    const humansNow = alivePlayersCache.filter(p => !p.isBot && p.alive);
-    for (const mob of [...mobs.values()]) {
+    const humansNow = aliveHumansCache;
+    for (const mob of mobs.values()) {
       if (mob.dead) continue;
       let far = false;
       if (!mob.boss && !mob.provoked && humansNow.length) {
@@ -3454,8 +3654,8 @@ function tick() {
         }
         far = md2 > 1500 * 1500;
       }
-      if (far && ((tickNumber + (mob.serial || 0)) % 2 === 1)) continue;
-      updateMobAI(mob, far ? DT * 2 : DT);
+      if (far && ((tickNumber + (mob.serial || 0)) % 4 !== 0)) continue;
+      updateMobAI(mob, far ? DT * 4 : DT);
     }
   }
   perfTotals.mobAI += performance.now() - phaseStart;
@@ -4008,8 +4208,9 @@ function authFail(socket, message) {
 
 io.on('connection', socket => {
   socket.data.joined = false;
-  socket.on('join', payload => {
+  socket.on('join', async payload => {
     if (socket.data.joined) return;
+    await accountsReady;
     const name = sanitizeName(payload && payload.name) || 'Flower' + Math.floor(100 + Math.random() * 900);
     if (accounts.byName[accountKey(name)]) {
       authFail(socket, 'That name belongs to an account. Log in with it, or pick a different guest name.');
@@ -4018,56 +4219,71 @@ io.on('connection', socket => {
     startPlayerSession(socket, name, sanitizeColor(payload && payload.color), null, null);
   });
 
-  socket.on('signup', payload => {
+  socket.on('signup', async payload => {
     if (socket.data.joined) return;
-    const name = sanitizeName(payload && payload.name);
-    const password = String((payload && payload.password) || '');
-    if (!name) return authFail(socket, 'Enter a username first.');
-    if (password.length < 4) return authFail(socket, 'Password needs at least 4 characters.');
-    const key = accountKey(name);
-    if (accounts.byName[key]) return authFail(socket, 'That name is taken. Switch to LOG IN instead.');
-    const salt = crypto.randomBytes(16).toString('hex');
-    const acct = {
-      name,
-      salt,
-      hash: hashPassword(password, salt),
-      token: makeToken(),
-      data: null,
-      onlineSocketId: null,
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    };
-    accounts.byName[key] = acct;
-    const player = startPlayerSession(socket, name, sanitizeColor(payload && payload.color), null, key, () => {
-      socket.emit('authOk', { name: acct.name, token: acct.token });
-    });
-    if (!player) delete accounts.byName[key];
+    try {
+      await accountsReady;
+      const name = sanitizeName(payload && payload.name);
+      const password = String((payload && payload.password) || '');
+      if (!name) return authFail(socket, 'Enter a username first.');
+      if (password.length < 4) return authFail(socket, 'Password needs at least 4 characters.');
+      const key = accountKey(name);
+      if (accounts.byName[key]) return authFail(socket, 'That name is taken. Switch to LOG IN instead.');
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = await hashPassword(password, salt);
+      if (accounts.byName[key]) return authFail(socket, 'That name is taken. Switch to LOG IN instead.');
+      const acct = {
+        name,
+        salt,
+        hash,
+        token: makeToken(),
+        data: null,
+        onlineSocketId: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      accounts.byName[key] = acct;
+      const player = startPlayerSession(socket, name, sanitizeColor(payload && payload.color), null, key, () => {
+        socket.emit('authOk', { name: acct.name, token: acct.token });
+      });
+      if (!player) delete accounts.byName[key];
+    } catch (err) {
+      console.error('Signup failed:', err.message);
+      authFail(socket, 'Could not create your account. Try again.');
+    }
   });
 
-  socket.on('login', payload => {
+  socket.on('login', async payload => {
     if (socket.data.joined) return;
-    const name = sanitizeName(payload && payload.name);
-    const password = String((payload && payload.password) || '');
-    const acct = name ? accounts.byName[accountKey(name)] : null;
-    if (!acct) return authFail(socket, 'No account with that name. Use SIGN UP to create one.');
-    const expected = Buffer.from(acct.hash, 'hex');
-    const provided = Buffer.from(hashPassword(password, acct.salt), 'hex');
-    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
-      return authFail(socket, 'Wrong password. Try again.');
+    try {
+      await accountsReady;
+      const name = sanitizeName(payload && payload.name);
+      const password = String((payload && payload.password) || '');
+      const acct = name ? accounts.byName[accountKey(name)] : null;
+      if (!acct) return authFail(socket, 'No account with that name. Use SIGN UP to create one.');
+      const expected = Buffer.from(acct.hash, 'hex');
+      const provided = Buffer.from(await hashPassword(password, acct.salt), 'hex');
+      if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+        return authFail(socket, 'Wrong password. Try again.');
+      }
+      if (acct.onlineSocketId && io.sockets.sockets.get(acct.onlineSocketId)) {
+        return authFail(socket, 'That account is already logged in elsewhere.');
+      }
+      const previousToken = acct.token;
+      acct.token = makeToken();
+      const player = startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color || (payload && payload.color)), acct.data, accountKey(acct.name), () => {
+        socket.emit('authOk', { name: acct.name, token: acct.token });
+      });
+      if (!player) acct.token = previousToken;
+    } catch (err) {
+      console.error('Login failed:', err.message);
+      authFail(socket, 'Login failed. Try again.');
     }
-    if (acct.onlineSocketId && io.sockets.sockets.get(acct.onlineSocketId)) {
-      return authFail(socket, 'That account is already logged in elsewhere.');
-    }
-    const previousToken = acct.token;
-    acct.token = makeToken();
-    const player = startPlayerSession(socket, acct.name, sanitizeColor(acct.data && acct.data.color || (payload && payload.color)), acct.data, accountKey(acct.name), () => {
-      socket.emit('authOk', { name: acct.name, token: acct.token });
-    });
-    if (!player) acct.token = previousToken;
   });
 
-  socket.on('tokenLogin', payload => {
+  socket.on('tokenLogin', async payload => {
     if (socket.data.joined) return;
+    await accountsReady;
     const name = sanitizeName(payload && payload.name);
     const token = String((payload && payload.token) || '');
     const acct = name ? accounts.byName[accountKey(name)] : null;

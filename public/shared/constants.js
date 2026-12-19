@@ -16,7 +16,7 @@
     SPAWN_X: 32000,
     SPAWN_Y: 32000,
     SAFE_RADIUS: 920,
-    TICK_RATE: 30,
+    TICK_RATE: 20,
     TILE: 64
   });
 
@@ -602,14 +602,12 @@
     'poison', 'burn', 'radiation', 'summonDamage', 'summonHp', 'beamDamage'
   ]));
 
-  const petalStatsCache = new Map();
+  // Slot-array caches keyed by numeric petal index (no string building per
+  // call — combat loops call this millions of times on a throttled CPU).
+  const petalIndexById = new Map(ALL_PETALS.map((petal, index) => [petal.id, index]));
+  const petalStatsSlots = ALL_PETALS.map(() => new Array(8).fill(null));
 
-  function getPetalStats(petalId, rarityIndex) {
-    const cacheKey = petalId + '|' + (rarityIndex | 0);
-    const cached = petalStatsCache.get(cacheKey);
-    if (cached) return cached;
-    const petal = PETAL_BY_ID[petalId];
-    if (!petal) return null;
+  function computePetalStats(petal, rarityIndex) {
     const rarity = getRarity(rarityIndex);
     const power = rarity.multiplier;
     const supportPower = Math.pow(1.72, rarityIndex);
@@ -621,7 +619,7 @@
     }
     stats.reload = Math.max(0.25, petal.stats.reload / (1 + rarityIndex * 0.035));
     stats.radius = petal.stats.radius * (1 + rarityIndex * 0.018);
-    const result = {
+    return {
       petalId: petal.id,
       name: petal.name,
       category: petal.category,
@@ -630,7 +628,19 @@
       rarity,
       stats
     };
-    petalStatsCache.set(cacheKey, result);
+  }
+
+  function getPetalStats(petalId, rarityIndex) {
+    const index = petalIndexById.get(petalId);
+    if (index === undefined) return null;
+    const r = rarityIndex | 0;
+    if (r < 0 || r > 7) return computePetalStats(PETAL_BY_ID[petalId], rarityIndex);
+    const slots = petalStatsSlots[index];
+    let result = slots[r];
+    if (!result) {
+      result = computePetalStats(PETAL_BY_ID[petalId], r);
+      slots[r] = result;
+    }
     return result;
   }
 
@@ -1135,9 +1145,24 @@
   const SPAWNABLE_MOBS = Object.freeze(ALL_PRIMARY_MOBS_FOR_EXPORT.filter(mob => !mob.hidden));
   const BOSS_MOBS = Object.freeze(ALL_PRIMARY_MOBS_FOR_EXPORT.filter(mob => mob.boss));
 
+  const mobIndexById = new Map(ALL_MOBS.map((mob, index) => [mob.id, index]));
+  const mobStatsSlots = ALL_MOBS.map(() => new Array(8).fill(null));
+
   function getMobStats(mobId, rarityIndex) {
-    const mob = MOB_BY_ID[mobId];
-    if (!mob) return null;
+    const index = mobIndexById.get(mobId);
+    if (index === undefined) return null;
+    const r = rarityIndex | 0;
+    if (r < 0 || r > 7) return computeMobStats(MOB_BY_ID[mobId], rarityIndex);
+    const slots = mobStatsSlots[index];
+    let result = slots[r];
+    if (!result) {
+      result = computeMobStats(MOB_BY_ID[mobId], r);
+      slots[r] = result;
+    }
+    return result;
+  }
+
+  function computeMobStats(mob, rarityIndex) {
     const rarity = getRarity(rarityIndex);
     const power = rarity.multiplier;
     return {

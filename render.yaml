@@ -9,3 +9,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      # Persistent account storage (usernames/passwords/progress). Set this
+      # in the Render dashboard to a Postgres connection string — a free
+      # Neon or Supabase database works (see README "Accounts"). Without it,
+      # accounts are stored in a local file that Render's free tier wipes
+      # whenever the service restarts.
+      - key: DATABASE_URL
+        sync: false

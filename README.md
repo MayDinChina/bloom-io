@@ -17,7 +17,15 @@ Open `http://localhost:3000`.
 - The launcher opens the live game server at <https://bloom-io.onrender.com/>.
 - The free Render service may take a little time to wake after being idle.
 - `.github/workflows/pages.yml` publishes the launcher to GitHub Pages when changes are pushed to `main`.
-- Accounts save to `data/accounts.json` (or `BLOOM_DATA_FILE`) during signup/login, every 15 seconds, and on disconnect. Render's free service uses an ephemeral filesystem, so saves may be lost when that service restarts or redeploys; durable online saves need persistent storage.
+- Accounts (usernames, salted password hashes, saved progress) are stored in **Postgres** when the `DATABASE_URL` environment variable is set, so logins and progress persist across Render restarts/redeploys and work from any device. Without `DATABASE_URL` they fall back to `data/accounts.json` (or `BLOOM_DATA_FILE`), which is fine locally but Render's free ephemeral filesystem wipes it whenever the service restarts.
+
+### Setting up persistent accounts on Render (one time, ~2 minutes)
+
+1. Create a free Postgres database, e.g. at [Neon](https://neon.tech) (free tier, no expiry) or [Supabase](https://supabase.com). Copy its connection string (`postgres://user:pass@host/db?sslmode=require`).
+2. In the Render dashboard: open the `bloom-io` web service → **Environment** → add `DATABASE_URL` with that connection string.
+3. Render redeploys on the next push (or click **Manual Deploy**). The server creates the `bloom_accounts` table itself on boot and keeps accounts in memory, writing changes back to the database within a second of any save.
+
+Local development needs no database: just run `npm start` and accounts go to `data/accounts.json`. To test the database path locally, set `DATABASE_URL` to any local Postgres (e.g. `postgres://postgres@localhost:5432/bloom`) and run the server.
 
 ## Controls
 
