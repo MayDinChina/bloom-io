@@ -32,8 +32,21 @@ app.use('/shared', express.static(path.join(__dirname, 'shared')));
 app.get('/health', (_req, res) => {
   const p = perfTotals;
   const n = Math.max(1, p.ticks);
+  const mobsByZone = { starter: 0, medium: 0, mythic: 0, ultra: 0, special: 0 };
+  for (const mob of mobs.values()) {
+    const zoneId = B.getZoneId(mob.x, mob.y, mob.biome);
+    if (mobsByZone[zoneId] !== undefined) mobsByZone[zoneId]++;
+  }
+  const botsByBiome = {};
+  const botsByZone = { starter: 0, medium: 0, mythic: 0, ultra: 0, special: 0 };
+  for (const player of players.values()) {
+    if (!player.isBot) continue;
+    if (player.homeBiome) botsByBiome[player.homeBiome] = (botsByBiome[player.homeBiome] || 0) + 1;
+    if (player.homeZoneId && botsByZone[player.homeZoneId] !== undefined) botsByZone[player.homeZoneId]++;
+  }
   res.json({
     ok: true, players: players.size, tick: tickNumber, mobs: mobs.size,
+    zones: { mobsByZone, botsByBiome, botsByZone },
     perfMsPerTick: {
       players: +(p.players / n).toFixed(2), mobAI: +(p.mobAI / n).toFixed(2),
       separate: +(p.separate / n).toFixed(2), spawners: +(p.spawners / n).toFixed(2),
@@ -470,6 +483,7 @@ let nextBossAt = 28;
 let nextSuperAt = 50;
 let activeSuper = null;
 let spawnAccumulator = 0;
+let botSpawnerCursor = 0;
 let bossListAccumulator = 0;
 let leaderboardAccumulator = 0;
 let botSquadAccumulator = 0;
@@ -631,12 +645,12 @@ function checkPortals(player) {
   }
 }
 
-function botTravelTo(bot, tx, ty) {
+function botTravelTo(bot, tx, ty, exact = false) {
   const portal = B.PORTALS.find(p => p.destBiome === B.getBiomeAt(tx, ty)) ||
     B.PORTALS.find(p => p.destBiome === 'garden');
   if (portal) pushEvent('portal', portal.x, portal.y, null, 'PORTAL', portal.color);
-  bot.x = clamp(tx + randomRange(-260, 260), 120, B.WORLD.SIZE - 120);
-  bot.y = clamp(ty + randomRange(-260, 260), 120, B.WORLD.SIZE - 120);
+  bot.x = clamp(tx + (exact ? 0 : randomRange(-260, 260)), 120, B.WORLD.SIZE - 120);
+  bot.y = clamp(ty + (exact ? 0 : randomRange(-260, 260)), 120, B.WORLD.SIZE - 120);
   bot.vx = 0;
   bot.vy = 0;
   bot.portalCooldownUntil = worldTime + 2.5;
@@ -983,6 +997,7 @@ function createMob(defId, x, y, rarityIndex, options = {}) {
     armorShredUntil: 0,
     boss: !!def.boss,
     biome: B.getBiomeAt(x, y),
+    zoneId: B.getZoneId(x, y),
     damageBy: {},
     initialMaxHp: stats.hp,
     segments: null,
@@ -1058,7 +1073,12 @@ function spawnMobsNearPlayer(player) {
   for (const entity of dynamicGrid.queryCircle(player.x, player.y, 1500)) {
     if (entity._netType === 'mob' && !entity.dead && !entity.boss) nearby++;
   }
-  if (nearby >= 110 || mobs.size >= B.SPAWNING.MAX_MOBS) return;
+  // Density is zoned: starter areas stay sparse, ultra/special areas pack in.
+  // Bots keep only a small local population so their home zones stay alive
+  // (they fight and loot) without inflating the global mob count.
+  const zoneCap = B.ZONE_DENSITY_CAP[B.getZoneId(player.x, player.y)] || 85;
+  const cap = player.isBot ? Math.min(10, zoneCap) : zoneCap;
+  if (nearby >= cap || mobs.size >= B.SPAWNING.MAX_MOBS) return;
   for (let attempt = 0; attempt < 12; attempt++) {
     const angle = Math.random() * Math.PI * 2;
     const minDistance = player.level < 4 ? 480 : B.SPAWNING.MIN_PLAYER_DISTANCE;
@@ -1066,22 +1086,14 @@ function spawnMobsNearPlayer(player) {
     const x = clamp(player.x + Math.cos(angle) * distance, 80, B.WORLD.SIZE - 80);
     const y = clamp(player.y + Math.sin(angle) * distance, 80, B.WORLD.SIZE - 80);
     if (B.distanceSq(x, y, B.WORLD.CENTER, B.WORLD.CENTER) < (B.WORLD.SAFE_RADIUS * 0.62) ** 2) continue;
-    const biome = B.getBiomeAt(x, y);
-    const candidates = B.SPAWNABLE_MOBS.filter(mob => mob.biome === biome && !mob.boss);
-    if (!candidates.length) continue;
-    const weighted = [];
-    for (const mob of candidates) {
-      const weight = Math.max(1, Math.round(10 / Math.pow(mob.tier || 1, 1.35)));
-      for (let i = 0; i < weight; i++) weighted.push(mob);
-    }
-    const chosen = pick(weighted);
-    // Zone difficulty is law: Garden spawns Commons, Crystal spawns Mythics,
-    // Ultras and Supers. The biome range replaces the old distance caps.
-    let rarity = B.rollBiomeRarity(biome, Math.random);
-    const biomeInfo = B.BIOMES[biome];
-    if (biomeInfo.difficulty <= 1 && player.level < 4) rarity = Math.min(rarity, 1);
+    if (player.isBot && (B.getBiomeAt(x, y) !== player.homeBiome || B.getZoneId(x, y, player.homeBiome) !== player.homeZoneId)) continue;
+    // The mob's def and rarity both come from the zone at the spawn point.
+    const picked = B.pickZoneMob(x, y, Math.random);
+    if (!picked) continue;
+    let rarity = picked.rarityIndex;
+    if (picked.zoneId === 'starter' && player.level < 4) rarity = Math.min(rarity, 1);
     if (!isPositionFree(x, y, 32)) continue;
-    spawnMob(chosen.id, x, y, rarity);
+    spawnMob(picked.defId, x, y, rarity);
     return;
   }
 }
@@ -1095,15 +1107,29 @@ function bossRarityFor(def) {
 }
 
 function spawnBossAt(def, rarityIndex) {
-  let x = B.BIOMES[def.biome].center.x + randomRange(-2200, 2200);
-  let y = B.BIOMES[def.biome].center.y + randomRange(-2200, 2200);
+  // Bosses usually surface near their biome center, but often emerge from
+  // the biome's ultra ring or its special zone instead.
+  const center = B.BIOMES[def.biome].center;
+  let x = center.x + randomRange(-2200, 2200);
+  let y = center.y + randomRange(-2200, 2200);
+  let finalRarity = rarityIndex;
+  const roll = Math.random();
+  if (roll < 0.25) {
+    const point = B.randomZonePoint(def.biome, 'ultra', Math.random);
+    x = point.x; y = point.y;
+    finalRarity = Math.max(finalRarity, 6);
+  } else if (roll < 0.45 && B.SPECIAL_BY_BIOME[def.biome]) {
+    const point = B.randomZonePoint(def.biome, 'special', Math.random);
+    x = point.x; y = point.y;
+    finalRarity = Math.max(finalRarity, 6);
+  }
   x = clamp(x, 200, B.WORLD.SIZE - 200);
   y = clamp(y, 200, B.WORLD.SIZE - 200);
   if (!isPositionFree(x, y, 80)) {
-    x = B.BIOMES[def.biome].center.x;
-    y = B.BIOMES[def.biome].center.y;
+    x = center.x;
+    y = center.y;
   }
-  return spawnMob(def.id, x, y, rarityIndex);
+  return spawnMob(def.id, x, y, finalRarity);
 }
 
 function announceBoss(mob) {
@@ -1282,7 +1308,11 @@ function spawnLoot(mob, killer) {
   // your backpack with that biome's petals - not just the Garden set.
   const biomeFamily = B.PETALS.filter(p => p.biome === mob.def.biome).map(p => p.id);
   if (biomeFamily.length) drops = [...new Set(drops.concat(biomeFamily))];
-  const biomeRange = B.getBiomeRarityRange(mob.def.biome || mob.biome);
+  // Loot rarity follows the zone the mob died in (a Mythic-zone kill in the
+  // Garden still drops Garden-tier ceilings only via its zone range).
+  const deathZoneId = B.getZoneId(mob.x, mob.y);
+  const deathSpecial = deathZoneId === 'special' ? B.getSpecialZoneAt(mob.x, mob.y) : null;
+  const biomeRange = B.zoneRarityRange(deathZoneId, deathSpecial ? deathSpecial.id : null);
   const xpValue = Math.max(1, Math.round(mob.xp));
   const gemCount = isBoss ? 8 : rarity >= 4 ? 3 : rarity >= 2 ? 2 : 1;
   const baseCount = isBoss ? Math.min(4, 2 + Math.floor(rarity / 3)) : 1;
@@ -1400,8 +1430,8 @@ function respawnPlayer(player) {
   player.poisonUntil = 0;
   player.leechUntil = 0;
   if (player.isBot && player.homeX !== undefined) {
-    player.x = clamp(player.homeX + randomRange(-180, 180), 160, B.WORLD.SIZE - 160);
-    player.y = clamp(player.homeY + randomRange(-180, 180), 160, B.WORLD.SIZE - 160);
+    player.x = clamp(player.homeX, 160, B.WORLD.SIZE - 160);
+    player.y = clamp(player.homeY, 160, B.WORLD.SIZE - 160);
   } else {
     player.x = B.WORLD.SPAWN_X + randomRange(-90, 90);
     player.y = B.WORLD.SPAWN_Y + randomRange(-90, 90);
@@ -2061,11 +2091,13 @@ function firePetalAbility(player, petal, data) {
   }
 }
 
-function nearestMobTo(x, y, range) {
+function nearestMobTo(x, y, range, biomeId, zoneId) {
   let best = null;
   let bestD = range * range;
   for (const entity of dynamicGrid.queryCircleRaw(x, y, range)) {
     if (entity._netType !== 'mob' || entity.dead) continue;
+    if (biomeId && entity.biome !== biomeId) continue;
+    if (zoneId && B.getZoneId(entity.x, entity.y, biomeId) !== zoneId) continue;
     const d = dist2(x, y, entity.x, entity.y);
     if (d < bestD) { bestD = d; best = entity; }
   }
@@ -3296,19 +3328,22 @@ function createBots() {
     const botsInBiome = [];
     for (let i = 0; i < B.SPAWNING.BOT_COUNT_PER_BIOME; i++) {
       serial++;
-      const level = Math.min(30, 1 + biome.difficulty * 2 + Math.floor(Math.random() * 3));
-      const angle = Math.random() * Math.PI * 2;
-      const dist = 120 + Math.random() * 500;
-      const rarityBase = clamp(biome.difficulty - 1, 0, 6);
+      // Each bot is permanently homed in one zone of its biome (see
+      // BOT_ZONE_CYCLE): distributed across the biome instead of clumped
+      // at its center, with gear scaled to the zone it lives in.
+      const homeZoneId = B.BOT_ZONE_CYCLE[i % B.BOT_ZONE_CYCLE.length];
+      const homePoint = B.randomZonePoint(biome.id, homeZoneId, Math.random);
+      const level = Math.min(30, 1 + biome.difficulty * 2 + (B.BOT_ZONE_LEVEL_BONUS[homeZoneId] || 0) + Math.floor(Math.random() * 3));
+      const rarityBase = clamp(B.BOT_ZONE_RARITY_BASE[homeZoneId] || 0, 0, 6);
       const bot = {
         id: nextId('b'),
         socketId: null,
         isBot: true,
-        simulationPhase: serial % 3,
+        simulationPhase: serial % 6,
         name: BOT_NAMES[(serial - 1) % BOT_NAMES.length] + '-' + serial,
         color: pick(['#f4a6c1', '#ffe65d', '#7eef6d', '#6fdcff', '#c98cff', '#ff8a63']),
-        x: clamp(biome.center.x + Math.cos(angle) * dist, 160, B.WORLD.SIZE - 160),
-        y: clamp(biome.center.y + Math.sin(angle) * dist, 160, B.WORLD.SIZE - 160),
+        x: clamp(homePoint.x, 160, B.WORLD.SIZE - 160),
+        y: clamp(homePoint.y, 160, B.WORLD.SIZE - 160),
         vx: 0, vy: 0, angle: Math.random() * TAU_SAFE(), aimAngle: 0,
         input: { moveX: 0, moveY: 0, attack: false, defense: false, aimAngle: 0 },
         viewW: 1600, viewH: 900,
@@ -3325,8 +3360,8 @@ function createBots() {
         regenAccumulator: 0, lastChat: -99, joinedAt: worldTime,
         mods: {}, petalWorld: [], petalViews: [], lastMoveMagnitude: 0, stunUntil: 0,
         portalCooldownUntil: 0, thinkAt: Math.random() * 0.5,
-        homeBiome: biome.id, homeX: biome.center.x, homeY: biome.center.y,
-        waypointX: biome.center.x, waypointY: biome.center.y,
+        homeBiome: biome.id, homeZoneId, homeX: homePoint.x, homeY: homePoint.y,
+        waypointX: homePoint.x, waypointY: homePoint.y,
         sideStep: 1, lastThinkX: 0, lastThinkY: 0, powerScore: 0
       };
       const pool = Object.values(B.PETAL_BY_ID).filter(p => (p.biome || 'garden') === biome.id);
@@ -3347,8 +3382,9 @@ function createBots() {
       bot.powerScore = botPowerScore(bot);
       botsInBiome.push(bot);
     }
-    // Three bots form a ready-made zone squad; the others remain available to invite.
-    botsInBiome.slice(0, 3).forEach((bot, index) => {
+    // One starter/medium/mythic bot form a ready-made squad; the rest stay
+    // available to invite.
+    [botsInBiome[0], botsInBiome[3], botsInBiome[6]].filter(Boolean).forEach((bot, index) => {
       bot.squadId = squad.id;
       squad.members.add(bot.id);
       if (index === 0) squad.leader = bot.id;
@@ -3389,7 +3425,15 @@ function updateBot(bot, dt) {
     if (nearMob && B.distance(bot.x, bot.y, nearMob.x, nearMob.y) < 1200) goalMob = nearMob;
     else { targetX = followingHuman.x + 70; targetY = followingHuman.y + 40; }
   } else {
-    goalMob = nearestMobTo(bot.x, bot.y, 950);
+    // Bots belong to their home zone: if something (a squad excursion, a
+    // boss race) has carried this bot far from home, travel back so biome
+    // populations never permanently migrate or clump.
+    const misplaced = B.getBiomeAt(bot.x, bot.y) !== bot.homeBiome ||
+      B.getZoneId(bot.x, bot.y, bot.homeBiome) !== bot.homeZoneId;
+    if ((misplaced || B.distance(bot.x, bot.y, bot.homeX, bot.homeY) > 6500) && worldTime >= (bot.travelCooldownUntil || 0)) {
+      botTravelTo(bot, bot.homeX, bot.homeY, true);
+    }
+    goalMob = nearestMobTo(bot.x, bot.y, 950, bot.homeBiome, bot.homeZoneId);
   }
 
   let desiredX = targetX;
@@ -3403,8 +3447,14 @@ function updateBot(bot, dt) {
     const wdx = bot.waypointX - bot.x;
     const wdy = bot.waypointY - bot.y;
     if (Math.hypot(wdx, wdy) < 140) {
-      bot.waypointX = clamp(bot.homeX + randomRange(-1500, 1500), 160, B.WORLD.SIZE - 160);
-      bot.waypointY = clamp(bot.homeY + randomRange(-1500, 1500), 160, B.WORLD.SIZE - 160);
+      // Wander through the home zone's navigable region, not across a biome
+      // border or into a progression tier the bot was not assigned to.
+      const point = B.randomZonePoint(bot.homeBiome, bot.homeZoneId, Math.random);
+      if (B.getBiomeAt(point.x, point.y) === bot.homeBiome && B.getZoneId(point.x, point.y, bot.homeBiome) === bot.homeZoneId) {
+        bot.waypointX = point.x; bot.waypointY = point.y;
+      } else {
+        bot.waypointX = bot.homeX; bot.waypointY = bot.homeY;
+      }
     }
     // Occasionally drift toward human players so bots are discoverable partners.
     const human = nearestPlayer(bot.x, bot.y, 2600);
@@ -3588,19 +3638,22 @@ function updateSpawners(dt) {
   spawnAccumulator += dt;
   if (spawnAccumulator >= 0.4) {
     spawnAccumulator = 0;
-    const humans = (alivePlayersCache || [...players.values()]).filter(p => !p.isBot && p.alive);
+    // Human activity keeps a responsive local population. Resident bots are
+    // serviced in a round-robin batch so 120 bots never all run spawn searches
+    // on the same frame; each still gets regular mobs to fight and loot.
+    const bots = [];
     for (const player of players.values()) {
-      if (player.isBot) {
-        // Bots only keep their surroundings populated when a human is nearby;
-        // far-away bot zones stay empty and cost almost nothing.
-        let humanNear = false;
-        for (const human of humans) {
-          if (dist2(player.x, player.y, human.x, human.y) < 5500 * 5500) { humanNear = true; break; }
-        }
-        if (!humanNear) continue;
-      }
-      const spawns = player.isBot ? 1 : 4;
+      if (!player.alive) continue;
+      if (player.isBot) { bots.push(player); continue; }
+      const zoneId = B.getZoneId(player.x, player.y);
+      const spawns = (zoneId === 'ultra' || zoneId === 'special') ? 8 : 4;
       for (let i = 0; i < spawns; i++) spawnMobsNearPlayer(player);
+    }
+    if (bots.length) {
+      const start = botSpawnerCursor % bots.length;
+      const count = Math.min(20, bots.length);
+      for (let i = 0; i < count; i++) spawnMobsNearPlayer(bots[(start + i) % bots.length]);
+      botSpawnerCursor = (start + count) % bots.length;
     }
   }
   if (worldTime >= nextBossAt) {
@@ -3617,6 +3670,14 @@ function updateSpawners(dt) {
     let near = false;
     for (const player of nearPlayers) {
       if (dist2(mob.x, mob.y, player.x, player.y) < B.SPAWNING.DESPAWN_DISTANCE ** 2) { near = true; break; }
+    }
+    if (!near) {
+      // Mobs around resident bots are kept (bounded by the bot spawn cap),
+      // so bot home zones stay alive between human visits.
+      const candidates = dynamicGrid.queryCircleRaw(mob.x, mob.y, 1800);
+      for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i]._netType === 'player') { near = true; break; }
+      }
     }
     if (!near) mobs.delete(id);
   }
@@ -3642,20 +3703,26 @@ function tick() {
   perfTotals.players += performance.now() - phaseStart;
   phaseStart = performance.now();
   {
-    const humansNow = aliveHumansCache;
     for (const mob of mobs.values()) {
       if (mob.dead) continue;
       let far = false;
-      if (!mob.boss && !mob.provoked && humansNow.length) {
-        let md2 = Infinity;
-        for (const human of humansNow) {
-          const d2 = dist2(mob.x, mob.y, human.x, human.y);
-          if (d2 < md2) md2 = d2;
+      if (!mob.boss) {
+        // The spatial grid includes bots and humans. Mobs near an active
+        // player keep full-rate combat; distant ambient mobs use a staggered
+        // 6x step, avoiding per-frame AI/path work across the whole world.
+        const nearby = dynamicGrid.queryCircleRaw(mob.x, mob.y, 1500);
+        let active = false;
+        for (let i = 0; i < nearby.length; i++) {
+          const player = nearby[i];
+          if (player._netType === 'player' && player.alive && dist2(mob.x, mob.y, player.x, player.y) <= 1500 * 1500) {
+            active = true;
+            break;
+          }
         }
-        far = md2 > 1500 * 1500;
+        far = !active;
       }
-      if (far && ((tickNumber + (mob.serial || 0)) % 4 !== 0)) continue;
-      updateMobAI(mob, far ? DT * 4 : DT);
+      if (far && ((tickNumber + (mob.serial || 0)) % 6 !== 0)) continue;
+      updateMobAI(mob, far ? DT * 6 : DT);
     }
   }
   perfTotals.mobAI += performance.now() - phaseStart;
@@ -3728,6 +3795,7 @@ function serializeSelf(player) {
     attack: player.attack,
     defense: player.defense,
     biome: B.getBiomeAt(player.x, player.y),
+    zone: (() => { const special = B.getSpecialZoneAt(player.x, player.y); return special ? special.name : null; })(),
     squadId: player.squadId,
     selected: player.selected,
     petals: player.petalViews,

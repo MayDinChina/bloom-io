@@ -156,7 +156,7 @@
     BOSS_INTERVAL: 45000,
     SUPER_INTERVAL: 95000,
     MAX_BOSSES: 6,
-    BOT_COUNT_PER_BIOME: 6
+    BOT_COUNT_PER_BIOME: 10
   });
 
   const SUPER_LOOT = Object.freeze({
@@ -198,6 +198,280 @@
     const t = Math.pow(random(), 1.7);
     return clamp(min + Math.floor(t * (max - min + 1)), min, max);
   }
+
+  // ---------------------------------------------------------------------------
+  // Rarity zones are a deterministic cartographic field around each biome's
+  // portal: warped boundaries form irregular ridges and coves, plus a curved
+  // route into one unique special enclave. Portal arrivals stay in starter.
+  // ---------------------------------------------------------------------------
+
+  // Farthest distance from the biome center that is still inside the biome's
+  // Voronoi cell (sampled over 72 directions against neighbor boundaries
+  // and the world edge).
+  const BIOME_TERRITORY_RADIUS = Object.freeze((() => {
+    const radii = {};
+    for (const biome of BIOME_LIST) {
+      let best = 0;
+      for (let i = 0; i < 72; i++) {
+        const angle = (i / 72) * Math.PI * 2;
+        const ux = Math.cos(angle), uy = Math.sin(angle);
+        let tMax = Infinity;
+        for (const other of BIOME_LIST) {
+          if (other === biome) continue;
+          const vx = other.center.x - biome.center.x;
+          const vy = other.center.y - biome.center.y;
+          const denom = 2 * (ux * vx + uy * vy);
+          if (denom <= 0) continue;
+          const t = (vx * vx + vy * vy) / denom;
+          if (t < tMax) tMax = t;
+        }
+        if (ux > 0.001) tMax = Math.min(tMax, (WORLD.SIZE - 400 - biome.center.x) / ux);
+        if (ux < -0.001) tMax = Math.min(tMax, (400 - biome.center.x) / ux);
+        if (uy > 0.001) tMax = Math.min(tMax, (WORLD.SIZE - 400 - biome.center.y) / uy);
+        if (uy < -0.001) tMax = Math.min(tMax, (400 - biome.center.y) / uy);
+        if (tMax > best) best = tMax;
+      }
+      radii[biome.id] = Math.max(6000, Math.floor(best));
+    }
+    return radii;
+  })());
+
+  const ZONE_BAND_FRACTIONS = Object.freeze({
+    starter: [0, 0.30],
+    medium: [0.30, 0.55],
+    mythic: [0.55, 0.80],
+    ultra: [0.80, 0.99]
+  });
+
+  // Consistent progression colors used by the map renderer in every biome.
+  const ZONE_BORDER_COLORS = Object.freeze({
+    starter: '#7eef6d', medium: '#ffe65d', mythic: '#42d9e8', ultra: '#ff4f91', special: '#c98cff'
+  });
+
+  // Every biome has a distinct cartographic silhouette. These parameters warp
+  // the radial progression field into ridges, coves and winding boundaries;
+  // the same field drives both spawning and ground-map outlines.
+  const BIOME_MAP_PROFILES = Object.freeze({
+    // [bearing, radius fraction, push, bearing width, radial width] sculpts
+    // hand-authored peninsulas, coves and branch points into the zone fronts.
+    garden:  { phase: 0.30, stretchX: 1.06, stretchY: 0.95, warp: 0.050, features: [[-1.85, 0.30, -0.12, 0.34, 0.12], [-0.75, 0.31, -0.08, 0.22, 0.11], [0.65, 0.55, 0.12, 0.33, 0.13], [2.2, 0.80, -0.12, 0.30, 0.16]] },
+    meadow:  { phase: 1.50, stretchX: 0.92, stretchY: 1.08, warp: 0.060, features: [[0.10, 0.30, 0.12, 0.35, 0.12], [1.0, 0.55, -0.12, 0.34, 0.14], [2.9, 0.55, 0.08, 0.28, 0.12], [-2.0, 0.80, -0.10, 0.31, 0.14]] },
+    desert:  { phase: 2.70, stretchX: 1.14, stretchY: 0.88, warp: 0.075, features: [[-2.5, 0.30, -0.10, 0.30, 0.11], [-0.25, 0.55, 0.13, 0.31, 0.13], [0.55, 0.56, 0.08, 0.23, 0.10], [2.4, 0.80, -0.13, 0.32, 0.15]] },
+    jungle:  { phase: 4.10, stretchX: 0.86, stretchY: 1.12, warp: 0.085, features: [[-1.4, 0.30, 0.12, 0.30, 0.12], [0.15, 0.55, -0.13, 0.36, 0.15], [1.05, 0.56, -0.08, 0.24, 0.10], [2.8, 0.80, 0.12, 0.29, 0.14]] },
+    tundra:  { phase: 5.20, stretchX: 1.08, stretchY: 0.92, warp: 0.070, features: [[-2.9, 0.30, -0.12, 0.34, 0.13], [-0.8, 0.55, 0.11, 0.30, 0.12], [0.6, 0.56, -0.09, 0.24, 0.11], [2.0, 0.80, 0.13, 0.32, 0.15]] },
+    ocean:   { phase: 0.90, stretchX: 0.90, stretchY: 1.10, warp: 0.090, features: [[-1.7, 0.30, 0.12, 0.38, 0.13], [-0.2, 0.55, -0.12, 0.32, 0.14], [0.8, 0.56, -0.08, 0.24, 0.10], [2.6, 0.80, 0.13, 0.35, 0.15]] },
+    volcano: { phase: 2.10, stretchX: 1.12, stretchY: 0.90, warp: 0.080, features: [[-2.2, 0.30, -0.12, 0.32, 0.12], [-0.4, 0.55, 0.13, 0.34, 0.13], [1.0, 0.56, -0.08, 0.23, 0.11], [2.5, 0.80, -0.12, 0.31, 0.15]] },
+    sewers:  { phase: 3.40, stretchX: 0.94, stretchY: 1.06, warp: 0.095, features: [[-2.8, 0.30, 0.12, 0.31, 0.12], [-1.4, 0.31, -0.08, 0.22, 0.10], [0.4, 0.55, -0.13, 0.35, 0.14], [2.1, 0.80, 0.12, 0.30, 0.14]] },
+    void:    { phase: 4.80, stretchX: 1.10, stretchY: 0.90, warp: 0.085, features: [[-2.0, 0.30, -0.10, 0.31, 0.12], [-0.6, 0.55, 0.13, 0.34, 0.13], [0.8, 0.56, 0.08, 0.23, 0.10], [2.7, 0.80, -0.13, 0.33, 0.15]] },
+    crystal: { phase: 5.70, stretchX: 0.90, stretchY: 1.10, warp: 0.070, features: [[-2.7, 0.30, 0.12, 0.32, 0.12], [-0.9, 0.55, -0.12, 0.33, 0.13], [0.55, 0.56, 0.09, 0.24, 0.10], [2.3, 0.80, 0.13, 0.31, 0.15]] },
+    sky:     { phase: 1.90, stretchX: 1.12, stretchY: 0.88, warp: 0.090, features: [[-1.9, 0.30, -0.12, 0.31, 0.12], [-0.25, 0.55, 0.12, 0.33, 0.13], [1.0, 0.56, -0.09, 0.24, 0.11], [2.8, 0.80, 0.12, 0.31, 0.15]] },
+    nether:  { phase: 3.00, stretchX: 0.88, stretchY: 1.12, warp: 0.080, features: [[-2.4, 0.30, 0.11, 0.33, 0.12], [-0.8, 0.55, -0.13, 0.34, 0.14], [0.4, 0.56, -0.08, 0.23, 0.10], [2.0, 0.80, 0.12, 0.30, 0.15]] }
+  });
+
+  const ZONE_RARITY_WEIGHTS = Object.freeze({
+    starter: Object.freeze([[0, 62], [1, 30], [2, 8]]),
+    medium: Object.freeze([[3, 58], [4, 42]]),
+    mythic: Object.freeze([[5, 86], [6, 14]]),
+    ultra: Object.freeze([[5, 8], [6, 92]])
+  });
+
+  // How many non-boss mobs may surround a player before the spawner pauses,
+  // per zone. Ultra/special areas are packed; starter areas stay sparse.
+  const ZONE_DENSITY_CAP = Object.freeze({
+    starter: 38,
+    medium: 72,
+    mythic: 112,
+    ultra: 150,
+    special: 128
+  });
+
+  const SPECIAL_ZONE_DEFS = [
+    { id: 'garden-thornwood', biome: 'garden', name: 'Thornwood', theme: 'thorn', color: '#3d6b34', light: '#b5e58e', dark: '#22401f', mobIds: ['queenAnt', 'gardenCentipede', 'soldierAnt', 'hornet', 'bumblebee', 'workerAnt'] },
+    { id: 'meadow-pollen-sanctum', biome: 'meadow', name: 'Pollen Sanctum', theme: 'pollen', color: '#c9a83c', light: '#ffe98a', dark: '#8a6d1f', mobIds: ['meadowpollensprite', 'meadowbutterbug', 'meadowhoneymouse', 'meadowpetalgoblin', 'meadowgrasshopper', 'cloverShell', 'meadowwildflowerdrifter'] },
+    { id: 'desert-glass-dunes', biome: 'desert', name: 'Glass Dunes', theme: 'glass', color: '#9fd3c0', light: '#e8fff5', dark: '#4d7a6a', mobIds: ['glasswingScarab', 'scarab', 'desertCentipede', 'scorpion', 'beetle', 'shinyLadybug'] },
+    { id: 'jungle-spore-hollow', biome: 'jungle', name: 'Spore Hollow', theme: 'spore', color: '#5e2a63', light: '#d98cff', dark: '#2c1430', mobIds: ['jungleBush', 'termite', 'jungleSpider', 'orchidMantis', 'goliathBeetle', 'firefly', 'mosquito'] },
+    { id: 'tundra-glacier-tomb', biome: 'tundra', name: 'Glacier Tomb', theme: 'glacier', color: '#7fb6c9', light: '#e8fbff', dark: '#33566b', mobIds: ['tundraglaciercrab', 'tundraancienticefather', 'tundrafrostbitequeen', 'tundrablizzardmoth', 'tundrafrozenladybug', 'tundrasnowbeetle'] },
+    { id: 'ocean-shell-zone', biome: 'ocean', name: 'Shell Zone', theme: 'shell', color: '#c98a7d', light: '#ffd9c9', dark: '#7d5248', mobIds: ['clam', 'crab', 'starfishMob', 'seaSponge', 'pufferfish', 'seaUrchin', 'leviathan', 'reefGuardian', 'jellyfish', 'electricEel'] },
+    { id: 'volcano-caldera-heart', biome: 'volcano', name: 'Caldera Heart', theme: 'caldera', color: '#6e1f14', light: '#ffb03a', dark: '#2b0a06', mobIds: ['volcanocalderatyrant', 'volcanocinderqueen', 'volcanomagmacentipede', 'volcanopitfiendfly', 'volcanoobsidianscorpion', 'volcanobasaltboulder'] },
+    { id: 'sewers-toxic-vault', biome: 'sewers', name: 'Toxic Vault', theme: 'toxic', color: '#3f6b1f', light: '#b6ff5e', dark: '#1c2b0d', mobIds: ['toxicSlime', 'sporeBarrel', 'sewerRat', 'helBeetle', 'catacombCentipede', 'silverfish', 'cockroach'] },
+    { id: 'void-event-horizon', biome: 'void', name: 'Event Horizon', theme: 'void', color: '#12081f', light: '#c76dff', dark: '#000000', mobIds: ['voidleviathanofthevoid', 'voidumbralqueen', 'voidnullbeetle', 'voidvoidcrab', 'voiddarkcentipede', 'voidnebulajellyfish', 'starlessSpider'] },
+    { id: 'crystal-prism-core', biome: 'crystal', name: 'Prism Core', theme: 'prism', color: '#7a4dd6', light: '#a8ffe8', dark: '#2b1452', mobIds: ['crystalheartofthecrystal', 'crystalcrystalqueen', 'crystallivinggeode', 'crystalprismcentipede', 'crystaldiamondscarab', 'crystalquartzgolem'] },
+    { id: 'sky-storm-throne', biome: 'sky', name: 'Storm Throne', theme: 'storm', color: '#3a4a8a', light: '#cfe8ff', dark: '#1c2447', mobIds: ['skyemperoroftheclouds', 'skywindqueen', 'skynimbusbeetle', 'skygalewasp', 'skyskylocust', 'cloudMoth'] },
+    { id: 'nether-avatar-forge', biome: 'nether', name: 'Avatar Forge', theme: 'forge', color: '#8a2a12', light: '#ffd23a', dark: '#33100a', mobIds: ['netheravatarofthenether', 'nethernetherqueen', 'nethermagmahound', 'netherobsidiangolem', 'netherflamemantis', 'emberScarab'] }
+  ];
+
+  const SPECIAL_EXCLUSIVE_MOB_IDS = Object.freeze({
+    garden: Object.freeze(['gardenCentipede']),
+    meadow: Object.freeze(['meadowpollensprite', 'meadowpetalgoblin', 'meadowwildflowerdrifter']),
+    desert: Object.freeze(['glasswingScarab', 'desertCentipede']),
+    jungle: Object.freeze(['jungleBush', 'orchidMantis']),
+    tundra: Object.freeze(['tundraglaciercrab', 'tundraancienticefather', 'tundrafrostbitequeen', 'tundrablizzardmoth', 'tundrafrozenladybug', 'tundrasnowbeetle']),
+    ocean: Object.freeze(['electricEel', 'reefGuardian']),
+    volcano: Object.freeze(['volcanocalderatyrant', 'volcanocinderqueen', 'volcanomagmacentipede', 'volcanopitfiendfly', 'volcanoobsidianscorpion', 'volcanobasaltboulder']),
+    sewers: Object.freeze(['toxicSlime', 'sporeBarrel', 'sewerRat', 'catacombCentipede']),
+    void: Object.freeze(['voidleviathanofthevoid', 'voidumbralqueen', 'voidnullbeetle', 'voidvoidcrab', 'voiddarkcentipede', 'voidnebulajellyfish', 'starlessSpider']),
+    crystal: Object.freeze(['crystalheartofthecrystal', 'crystalcrystalqueen', 'crystallivinggeode', 'crystalprismcentipede', 'crystaldiamondscarab', 'crystalquartzgolem']),
+    sky: Object.freeze(['skyemperoroftheclouds', 'skywindqueen', 'skynimbusbeetle', 'skygalewasp', 'skyskylocust', 'cloudMoth']),
+    nether: Object.freeze(['netheravatarofthenether', 'nethernetherqueen', 'nethermagmahound', 'netherobsidiangolem', 'netherflamemantis', 'emberScarab'])
+  });
+
+  const SPECIAL_ZONES = Object.freeze(SPECIAL_ZONE_DEFS.map(def => {
+    const biome = BIOMES[def.biome];
+    const radius = BIOME_TERRITORY_RADIUS[def.biome];
+    const toGarden = Math.atan2(WORLD.CENTER - biome.center.y, WORLD.CENTER - biome.center.x);
+    let cx = biome.center.x, cy = biome.center.y;
+    for (const side of [1, -1]) {
+      const angle = toGarden + side * 1.75;
+      const dist = radius * 0.62;
+      const px = clamp(biome.center.x + Math.cos(angle) * dist, 3000, WORLD.SIZE - 3000);
+      const py = clamp(biome.center.y + Math.sin(angle) * dist, 3000, WORLD.SIZE - 3000);
+      if (getBiomeAt(px, py) === def.biome) { cx = px; cy = py; break; }
+    }
+    return Object.freeze({
+      ...def,
+      cx: Math.round(cx), cy: Math.round(cy),
+      r: Math.round(clamp(radius * 0.17, 1800, 2900)),
+      weights: Object.freeze([[5, 48], [6, 38], [7, 14]])
+    });
+  }));
+
+  const SPECIAL_BY_BIOME = Object.freeze(SPECIAL_ZONES.reduce((out, zone) => { out[zone.biome] = zone; return out; }, {}));
+  const SPECIAL_BY_ID = Object.freeze(SPECIAL_ZONES.reduce((out, zone) => { out[zone.id] = zone; return out; }, {}));
+
+  function pointSegmentDistanceSq(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay;
+    const lengthSq = dx * dx + dy * dy;
+    const t = lengthSq > 0 ? clamp(((px - ax) * dx + (py - ay) * dy) / lengthSq, 0, 1) : 0;
+    return distanceSq(px, py, ax + dx * t, ay + dy * t);
+  }
+
+  function getSpecialZoneAt(x, y, biomeId) {
+    const biome = biomeId || getBiomeAt(x, y);
+    const special = SPECIAL_BY_BIOME[biome];
+    if (!special) return null;
+    const dx = x - special.cx, dy = y - special.cy;
+    const angle = Math.atan2(dy, dx);
+    const edge = special.r * (1 + 0.13 * Math.sin(angle * 3 + special.cx * 0.0007) +
+      0.075 * Math.cos(angle * 5 - special.cy * 0.0005) + 0.035 * Math.sin(angle * 9 + 1.2));
+    if (dx * dx + dy * dy <= edge * edge) return special;
+
+    // A narrow, curved approach makes each enclave part of the world route
+    // rather than an isolated circular arena. The endpoint remains the
+    // biome-specific landmark, so it is still a destination, not a corridor.
+    const center = BIOMES[biome].center;
+    const vx = special.cx - center.x, vy = special.cy - center.y;
+    const length = Math.max(1, Math.hypot(vx, vy));
+    const startX = center.x + vx / length * Math.min(length * 0.52, BIOME_TERRITORY_RADIUS[biome] * 0.42);
+    const startY = center.y + vy / length * Math.min(length * 0.52, BIOME_TERRITORY_RADIUS[biome] * 0.42);
+    const bend = BIOME_TERRITORY_RADIUS[biome] * 0.11;
+    const controlX = (startX + special.cx) * 0.5 - vy / length * bend;
+    const controlY = (startY + special.cy) * 0.5 + vx / length * bend;
+    const pathWidth = Math.max(390, special.r * 0.19);
+    if (pointSegmentDistanceSq(x, y, startX, startY, controlX, controlY) <= pathWidth * pathWidth ||
+        pointSegmentDistanceSq(x, y, controlX, controlY, special.cx, special.cy) <= pathWidth * pathWidth) return special;
+    return null;
+  }
+
+  function biomeZoneProgress(x, y, biomeId) {
+    const biome = BIOMES[biomeId] || BIOME_LIST[0];
+    const profile = BIOME_MAP_PROFILES[biome.id] || BIOME_MAP_PROFILES.garden;
+    const radius = BIOME_TERRITORY_RADIUS[biome.id] || 12000;
+    let dx = x - biome.center.x, dy = y - biome.center.y;
+    const warp = radius * profile.warp;
+    dx += Math.sin(dy / (radius * 0.23) + profile.phase) * warp;
+    dy += Math.sin(dx / (radius * 0.19) - profile.phase * 1.3) * warp * 0.72;
+    const angle = Math.atan2(dy, dx);
+    const coast = 1 + 0.105 * Math.sin(angle * 3 + profile.phase) +
+      0.062 * Math.cos(angle * 5 - profile.phase * 1.7) +
+      0.033 * Math.sin(angle * 9 + profile.phase * 2.2);
+    const baseFraction = Math.hypot(dx * profile.stretchX, dy * profile.stretchY) / coast / radius;
+    let sculpt = 0;
+    for (const feature of profile.features) {
+      let bearingDelta = angle - feature[0];
+      if (bearingDelta > Math.PI) bearingDelta -= Math.PI * 2;
+      else if (bearingDelta < -Math.PI) bearingDelta += Math.PI * 2;
+      const a = bearingDelta / feature[3];
+      const r = (baseFraction - feature[1]) / feature[4];
+      sculpt += feature[2] * Math.exp(-0.5 * (a * a + r * r));
+    }
+    return baseFraction + sculpt;
+  }
+
+  function getZoneId(x, y, biomeId) {
+    const biome = biomeId || getBiomeAt(x, y);
+    if (getSpecialZoneAt(x, y, biome)) return 'special';
+    const frac = biomeZoneProgress(x, y, biome);
+    if (frac < 0.30) return 'starter';
+    if (frac < 0.55) return 'medium';
+    if (frac < 0.80) return 'mythic';
+    return 'ultra';
+  }
+
+  function zoneWeights(zoneId, specialId) {
+    if (zoneId === 'special' && specialId && SPECIAL_BY_ID[specialId]) return SPECIAL_BY_ID[specialId].weights;
+    return ZONE_RARITY_WEIGHTS[zoneId] || ZONE_RARITY_WEIGHTS.starter;
+  }
+
+  function rollZoneRarity(zoneId, random, specialId) {
+    const weights = zoneWeights(zoneId, specialId);
+    let total = 0;
+    for (const [, w] of weights) total += w;
+    let roll = random() * total;
+    for (const [rarity, w] of weights) {
+      roll -= w;
+      if (roll < 0) return rarity;
+    }
+    return weights[weights.length - 1][0];
+  }
+
+  function zoneRarityRange(zoneId, specialId) {
+    const weights = zoneWeights(zoneId, specialId);
+    return [weights[0][0], weights[weights.length - 1][0]];
+  }
+
+  function randomZonePoint(biomeId, zoneId, random) {
+    const biome = BIOMES[biomeId] || BIOME_LIST[0];
+    const rng = random || Math.random;
+    if (zoneId === 'special') {
+      const special = SPECIAL_BY_BIOME[biomeId];
+      if (special) {
+        for (let attempt = 0; attempt < 64; attempt++) {
+          const angle = rng() * Math.PI * 2;
+          const dist = special.r * 1.18 * Math.sqrt(rng());
+          const x = special.cx + Math.cos(angle) * dist;
+          const y = special.cy + Math.sin(angle) * dist;
+          if (getBiomeAt(x, y) === biomeId && getZoneId(x, y, biomeId) === 'special') return { x, y };
+        }
+        return { x: special.cx, y: special.cy };
+      }
+    }
+    const band = ZONE_BAND_FRACTIONS[zoneId] || ZONE_BAND_FRACTIONS.starter;
+    const radius = BIOME_TERRITORY_RADIUS[biomeId] || 12000;
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const angle = rng() * Math.PI * 2;
+      const frac = band[0] + (band[1] - band[0]) * rng();
+      const x = clamp(biome.center.x + Math.cos(angle) * frac * radius, 300, WORLD.SIZE - 300);
+      const y = clamp(biome.center.y + Math.sin(angle) * frac * radius, 300, WORLD.SIZE - 300);
+      if (getBiomeAt(x, y) === biomeId && getZoneId(x, y, biomeId) === zoneId) return { x, y };
+    }
+    // Deterministic fallback guarantees a point in the requested region even
+    // for skinny Voronoi cells near world edges.
+    const step = radius / 20;
+    for (let ring = 0; ring <= 20; ring++) {
+      for (let sample = 0; sample < 48; sample++) {
+        const angle = sample / 48 * Math.PI * 2;
+        const x = clamp(biome.center.x + Math.cos(angle) * ring * step, 300, WORLD.SIZE - 300);
+        const y = clamp(biome.center.y + Math.sin(angle) * ring * step, 300, WORLD.SIZE - 300);
+        if (getBiomeAt(x, y) === biomeId && getZoneId(x, y, biomeId) === zoneId) return { x, y };
+      }
+    }
+    return { x: biome.center.x, y: biome.center.y };
+  }
+
+  // Bot home assignment: 10 bots per biome spread across its zones.
+  const BOT_ZONE_CYCLE = Object.freeze(['starter', 'starter', 'starter', 'medium', 'medium', 'medium', 'mythic', 'mythic', 'ultra', 'special']);
+  const BOT_ZONE_LEVEL_BONUS = Object.freeze({ starter: 0, medium: 2, mythic: 4, ultra: 6, special: 5 });
+  const BOT_ZONE_RARITY_BASE = Object.freeze({ starter: 0, medium: 3, mythic: 5, ultra: 6, special: 5 });
 
   function generatePortals() {
     const portals = [];
@@ -870,6 +1144,13 @@
       description: 'A translucent drifter that periodically emits an electric shock ring.'
     },
     {
+      id: 'electricEel', name: 'Rift Eel', biome: 'ocean', behavior: 'jellyfish', tier: 4,
+      stats: { hp: 188, damage: 22, speed: 126, radius: 24, xp: 68, armor: 7 },
+      visual: { shape: 'leech', color: '#347f9b', accent: '#a8fff3', size: 1.3, glow: true },
+      drops: ['lightning', 'shell', 'jelly', 'salt'], boss: false, ranged: true,
+      description: 'A shell-zone eel that coils through the reefs and releases a charged shock ring.'
+    },
+    {
       id: 'starfishMob', name: 'Starfish', biome: 'ocean', behavior: 'starfishMob', tier: 2,
       stats: { hp: 90, damage: 9, speed: 42, radius: 18, xp: 18, armor: 4, regen: 12 },
       visual: { shape: 'starfish', color: '#e77b68', accent: '#ffbe7f', size: 1.05 },
@@ -1176,6 +1457,74 @@
     };
   }
 
+  // Zone mob pools: cached weighted def lists per biome+zone. Regular zones
+  // pick biome creatures by tier band (boss defs stay event-only); special
+  // zones use their themed roster, boss defs included as rare residents.
+  const biomeSpawnableCache = new Map();
+  function biomeSpawnables(biomeId) {
+    let list = biomeSpawnableCache.get(biomeId);
+    if (!list) {
+      // Signature creatures stay exclusive to their themed enclave while the
+      // familiar biome roster remains available throughout ordinary zones.
+      const specialRoster = new Set(SPECIAL_EXCLUSIVE_MOB_IDS[biomeId] || []);
+      list = SPAWNABLE_MOBS.filter(mob => mob.biome === biomeId && !mob.boss && !specialRoster.has(mob.id));
+      biomeSpawnableCache.set(biomeId, list);
+    }
+    return list;
+  }
+
+  const zonePoolCache = new Map();
+  function zoneMobPool(biomeId, zoneId, specialId) {
+    const cacheKey = biomeId + '|' + zoneId + '|' + (specialId || '');
+    let pool = zonePoolCache.get(cacheKey);
+    if (pool) return pool;
+    let defs;
+    if (zoneId === 'special' && specialId && SPECIAL_BY_ID[specialId]) {
+      defs = SPECIAL_BY_ID[specialId].mobIds.map(id => MOB_BY_ID[id]).filter(Boolean);
+      if (!defs.length) defs = biomeSpawnables(biomeId);
+    } else {
+      const all = biomeSpawnables(biomeId);
+      if (zoneId === 'starter') defs = all.filter(mob => (mob.tier || 1) <= 2);
+      else if (zoneId === 'medium') defs = all.filter(mob => (mob.tier || 1) >= 2 && (mob.tier || 1) <= 4);
+      else if (zoneId === 'mythic') defs = all.filter(mob => (mob.tier || 1) >= 3);
+      else defs = all.filter(mob => (mob.tier || 1) >= 4);
+      if (defs.length < 3 && all.length) {
+        const sorted = [...all].sort((a, b) => (a.tier || 1) - (b.tier || 1));
+        const half = Math.max(3, Math.ceil(sorted.length / 2));
+        defs = (zoneId === 'starter' || zoneId === 'medium')
+          ? sorted.slice(0, half)
+          : sorted.slice(sorted.length - half);
+      }
+    }
+    const weighted = [];
+    for (const mob of defs) {
+      const weight = Math.max(1, Math.round(10 / Math.pow(mob.tier || 1, 1.35)));
+      for (let i = 0; i < weight; i++) weighted.push(mob);
+    }
+    pool = Object.freeze({ defs: Object.freeze(defs), weighted: Object.freeze(weighted) });
+    zonePoolCache.set(cacheKey, pool);
+    return pool;
+  }
+
+  // Single entry point used by the spawner: given a spawn position, choose
+  // the mob def and rarity for the zone that position falls in.
+  function pickZoneMob(x, y, random) {
+    const rng = random || Math.random;
+    const biomeId = getBiomeAt(x, y);
+    const special = getSpecialZoneAt(x, y, biomeId);
+    const zoneId = special ? 'special' : getZoneId(x, y, biomeId);
+    const pool = zoneMobPool(biomeId, zoneId, special ? special.id : null);
+    if (!pool.weighted.length) return null;
+    const def = pool.weighted[Math.floor(rng() * pool.weighted.length)];
+    return {
+      defId: def.id,
+      rarityIndex: rollZoneRarity(zoneId, rng, special ? special.id : null),
+      zoneId,
+      biome: biomeId,
+      specialId: special ? special.id : null
+    };
+  }
+
   const RARITY_SPAWN_WEIGHTS = Object.freeze([56, 25, 10, 4.5, 2.1, 1.1, 0.28, 0.05]);
   const BOSS_RARITY_WEIGHTS = Object.freeze([0, 0, 0, 0, 8, 22, 48, 22]);
 
@@ -1335,6 +1684,23 @@
       decorations.push({ x, y, biome: getBiomeAt(x, y), variant: Math.floor(random() * 6), scale: 0.7 + random() * 1.2, phase: random() * Math.PI * 2 });
     }
 
+    // Themed decorations inside every special zone enclave.
+    for (const special of SPECIAL_ZONES) {
+      for (let i = 0; i < 42; i++) {
+        const angle = random() * Math.PI * 2;
+        const dist = special.r * 0.92 * Math.sqrt(random());
+        decorations.push({
+          x: special.cx + Math.cos(angle) * dist,
+          y: special.cy + Math.sin(angle) * dist,
+          biome: special.biome,
+          zone: special.id,
+          variant: Math.floor(random() * 6),
+          scale: 0.8 + random() * 1.3,
+          phase: random() * Math.PI * 2
+        });
+      }
+    }
+
     return { walls, circles, hazards, decorations, portals: PORTALS, seed: seed || 0xB1003 };
   }
 
@@ -1360,6 +1726,10 @@
     STATIC_WORLD_SEED,
     clamp, lerp, distance, distanceSq, normalize, getBiomeAt, getBiomeInfo, getBiomeRarityRange, rollBiomeRarity,
     getRarity, getPetalStats, getMobStats, rollRarity, xpForLevel, getUnlockedSlots,
+    BIOME_TERRITORY_RADIUS, BIOME_MAP_PROFILES, ZONE_BAND_FRACTIONS, ZONE_BORDER_COLORS, ZONE_RARITY_WEIGHTS, ZONE_DENSITY_CAP,
+    SPECIAL_ZONES, SPECIAL_BY_BIOME, SPECIAL_BY_ID, SPECIAL_EXCLUSIVE_MOB_IDS,
+    getSpecialZoneAt, biomeZoneProgress, getZoneId, rollZoneRarity, zoneRarityRange, randomZonePoint, zoneMobPool, pickZoneMob,
+    BOT_ZONE_CYCLE, BOT_ZONE_LEVEL_BONUS, BOT_ZONE_RARITY_BASE,
     generateWorldStatics, mulberry32
   };
 });

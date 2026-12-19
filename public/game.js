@@ -28,6 +28,7 @@
   const GROUND_CHUNK_TILES = 4;
   const GROUND_CHUNK_SIZE = B.WORLD.TILE * GROUND_CHUNK_TILES;
   const GROUND_CHUNK_CACHE_LIMIT = 128;
+  const ZONE_BORDER_RANK = Object.freeze({ starter: 0, medium: 1, mythic: 2, ultra: 3, special: 4 });
   const MINIMAP_REFRESH_MS = 100;
   let lastMinimapRender = -Infinity;
 
@@ -1782,6 +1783,7 @@
           const x = column * tile;
           const y = row * tile;
           const biome = B.getBiomeAt(tx * tile + tile / 2, ty * tile + tile / 2);
+          const zoneId = B.getZoneId(tx * tile + tile / 2, ty * tile + tile / 2, biome);
           ctx.fillStyle = B.BIOMES[biome].color;
           ctx.fillRect(x, y, tile, tile);
           ctx.save();
@@ -1789,6 +1791,7 @@
           ctx.rect(x, y, tile, tile);
           ctx.clip();
           drawBiomeTile(x, y, tile, biome, tx, ty, hash2(tx, ty, 19));
+          drawZoneTile(x, y, tile, tx, ty, biome, zoneId);
           ctx.restore();
         }
       }
@@ -1796,6 +1799,44 @@
       ctx = mainContext;
     }
     return chunkCanvas;
+  }
+
+  function drawZoneTile(x, y, tile, tx, ty, biome, zoneId) {
+    const zoneColor = B.ZONE_BORDER_COLORS[zoneId];
+    if (zoneColor) {
+      ctx.fillStyle = hexAlpha(zoneColor, zoneId === 'special' ? 0.075 : 0.045);
+      ctx.fillRect(x, y, tile, tile);
+    }
+
+    const neighbors = [
+      { dx: 0, dy: -1, x1: x, y1: y, x2: x + tile, y2: y },
+      { dx: 1, dy: 0, x1: x + tile, y1: y, x2: x + tile, y2: y + tile },
+      { dx: 0, dy: 1, x1: x + tile, y1: y + tile, x2: x, y2: y + tile },
+      { dx: -1, dy: 0, x1: x, y1: y + tile, x2: x, y2: y }
+    ];
+    for (const edge of neighbors) {
+      const nx = (tx + edge.dx) * tile + tile / 2;
+      const ny = (ty + edge.dy) * tile + tile / 2;
+      const neighborBiome = B.getBiomeAt(nx, ny);
+      if (neighborBiome !== biome) continue;
+      const neighborZone = B.getZoneId(nx, ny, biome);
+      if (neighborZone === zoneId) continue;
+      const borderZone = zoneId === 'special' || neighborZone === 'special'
+        ? 'special' : (ZONE_BORDER_RANK[zoneId] > ZONE_BORDER_RANK[neighborZone] ? zoneId : neighborZone);
+      const color = B.ZONE_BORDER_COLORS[borderZone] || '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(edge.x1, edge.y1);
+      ctx.lineTo(edge.x2, edge.y2);
+      ctx.strokeStyle = 'rgba(20, 25, 30, 0.48)';
+      ctx.lineWidth = 4.2;
+      ctx.stroke();
+      ctx.strokeStyle = hexAlpha(color, 0.86);
+      ctx.lineWidth = 1.8;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 3;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
   }
 
   function drawBiomeTile(x, y, tile, biome, tx, ty, h) {
@@ -1932,11 +1973,57 @@
     ctx.restore();
   }
 
+  function drawSpecialDecoration(special, decor) {
+    ctx.strokeStyle = hexAlpha(special.light, 0.72);
+    ctx.fillStyle = hexAlpha(special.light, 0.34);
+    ctx.lineWidth = 1.8;
+    ctx.shadowColor = special.light;
+    ctx.shadowBlur = 5;
+    const variant = decor.variant % 3;
+    if (special.theme === 'shell') {
+      ctx.beginPath(); ctx.arc(0, 0, 7 + variant, Math.PI, TAU); ctx.stroke();
+      for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(0, 1); ctx.lineTo(i * 2.4, -7 - variant); ctx.stroke(); }
+    } else if (special.theme === 'thorn') {
+      ctx.beginPath(); ctx.moveTo(-8, 5); ctx.lineTo(7, -5); ctx.moveTo(-5, -7); ctx.lineTo(7, 6); ctx.stroke();
+      for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(i * 4, i * -3); ctx.lineTo(i * 4 - 3, i * -3 - 4); ctx.stroke(); }
+    } else if (special.theme === 'glass' || special.theme === 'prism') {
+      ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(7, 0); ctx.lineTo(0, 9); ctx.lineTo(-7, 0); ctx.closePath(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, -9); ctx.lineTo(1, 1); ctx.lineTo(7, 0); ctx.moveTo(1, 1); ctx.lineTo(0, 9); ctx.stroke();
+    } else if (special.theme === 'spore' || special.theme === 'pollen') {
+      ctx.beginPath(); ctx.arc(0, -2, 6 + variant, Math.PI, TAU); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-2, 0); ctx.lineTo(-2, 7); ctx.lineTo(3, 7); ctx.lineTo(3, 0); ctx.stroke();
+      ctx.beginPath(); ctx.arc(0, -2, 1.5, 0, TAU); ctx.fill();
+    } else if (special.theme === 'glacier' || special.theme === 'storm') {
+      for (let i = 0; i < 3; i++) {
+        const a = i * Math.PI / 3 + decor.phase;
+        ctx.beginPath(); ctx.moveTo(Math.cos(a) * 8, Math.sin(a) * 8); ctx.lineTo(-Math.cos(a) * 8, -Math.sin(a) * 8); ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(0, 0, 2, 0, TAU); ctx.fill();
+    } else if (special.theme === 'caldera' || special.theme === 'forge') {
+      ctx.beginPath(); ctx.moveTo(-6, 7); ctx.lineTo(-3, 1); ctx.lineTo(-1, 4); ctx.lineTo(2, -7); ctx.lineTo(7, 3); ctx.lineTo(4, 7); ctx.closePath(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-2, 6); ctx.lineTo(1, 2); ctx.lineTo(3, 6); ctx.fill();
+    } else if (special.theme === 'toxic') {
+      for (let i = 0; i < 3; i++) {
+        const a = decor.phase + i * TAU / 3;
+        ctx.beginPath(); ctx.arc(Math.cos(a) * 4, Math.sin(a) * 4, 2 + (i === variant ? 1 : 0), 0, TAU); ctx.stroke();
+      }
+    } else {
+      ctx.beginPath(); ctx.arc(0, 0, 7, decor.phase, decor.phase + Math.PI * 1.55); ctx.stroke();
+      ctx.beginPath(); ctx.arc(Math.cos(decor.phase) * 7, Math.sin(decor.phase) * 7, 2, 0, TAU); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+  }
+
   function drawDecoration(decor) {
     const biome = decor.biome;
     ctx.save();
     ctx.translate(decor.x, decor.y);
     ctx.scale(decor.scale, decor.scale);
+    if (decor.zone && B.SPECIAL_BY_ID[decor.zone]) {
+      drawSpecialDecoration(B.SPECIAL_BY_ID[decor.zone], decor);
+      ctx.restore();
+      return;
+    }
     if (biome === 'garden') {
       ctx.fillStyle = ['#f4a6c1', '#ffe65d', '#f3f0d0'][decor.variant % 3];
       for (let i = 0; i < 4; i++) { const a = i / 4 * TAU; ctx.beginPath(); ctx.arc(Math.cos(a) * 3, Math.sin(a) * 3, 2.2, 0, TAU); ctx.fill(); }
@@ -3657,12 +3744,44 @@
     cache.width = size;
     cache.height = size;
     const cacheCtx = cache.getContext('2d');
+    const biomeIds = new Array(size * size);
+    const zoneIds = new Array(size * size);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
+        const index = y * size + x;
         const worldX = (x + 0.5) / size * B.WORLD.SIZE;
         const worldY = (y + 0.5) / size * B.WORLD.SIZE;
-        cacheCtx.fillStyle = B.BIOMES[B.getBiomeAt(worldX, worldY)].color;
+        const biome = B.getBiomeAt(worldX, worldY);
+        const zone = B.getZoneId(worldX, worldY, biome);
+        biomeIds[index] = biome;
+        zoneIds[index] = zone;
+        cacheCtx.fillStyle = B.BIOMES[biome].color;
         cacheCtx.fillRect(x, y, 1, 1);
+        cacheCtx.fillStyle = hexAlpha(B.ZONE_BORDER_COLORS[zone] || '#ffffff', zone === 'special' ? 0.24 : 0.13);
+        cacheCtx.fillRect(x, y, 1, 1);
+      }
+    }
+    // Low-resolution overview keeps the same borders as ground terrain, but
+    // bakes them once so the live minimap costs only a single drawImage.
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const index = y * size + x;
+        const biome = biomeIds[index];
+        const zone = zoneIds[index];
+        const right = x + 1 < size ? index + 1 : -1;
+        const below = y + 1 < size ? index + size : -1;
+        if (right >= 0 && biomeIds[right] === biome && zoneIds[right] !== zone) {
+          const border = zone === 'special' || zoneIds[right] === 'special' ? 'special' :
+            (ZONE_BORDER_RANK[zone] > ZONE_BORDER_RANK[zoneIds[right]] ? zone : zoneIds[right]);
+          cacheCtx.fillStyle = hexAlpha(B.ZONE_BORDER_COLORS[border], 0.96);
+          cacheCtx.fillRect(x + 0.65, y, 0.7, 1);
+        }
+        if (below >= 0 && biomeIds[below] === biome && zoneIds[below] !== zone) {
+          const border = zone === 'special' || zoneIds[below] === 'special' ? 'special' :
+            (ZONE_BORDER_RANK[zone] > ZONE_BORDER_RANK[zoneIds[below]] ? zone : zoneIds[below]);
+          cacheCtx.fillStyle = hexAlpha(B.ZONE_BORDER_COLORS[border], 0.96);
+          cacheCtx.fillRect(x, y + 0.65, 1, 0.7);
+        }
       }
     }
     state.minimapCache = cache;
