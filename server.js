@@ -18,6 +18,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const TICK_MS = 1000 / B.WORLD.TICK_RATE;
 const DT = 1 / B.WORLD.TICK_RATE;
 const SNAPSHOT_RATE = 20;
+const SOLID_MOB_KINDS = new Set(['boulder', 'cactusMob', 'jungleBush', 'sporeBarrel', 'vineWhip', 'seaSponge']);
 const app = express();
 const httpServer = http.createServer(app);
 const io = new Server(httpServer, {
@@ -47,6 +48,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true, players: players.size, tick: tickNumber, mobs: mobs.size,
     zones: { mobsByZone, botsByBiome, botsByZone },
+    accountStorage: dbPool ? 'postgres' : 'file',
     perfMsPerTick: {
       players: +(p.players / n).toFixed(2), mobAI: +(p.mobAI / n).toFixed(2),
       separate: +(p.separate / n).toFixed(2), spawners: +(p.spawners / n).toFixed(2),
@@ -2857,12 +2859,11 @@ function handlePetalMobCollisions() {
 
 function handleMobPlayerCollisions() {
   for (const player of players.values()) {
-    if (!player.alive) continue;
+    if (!player.alive || (player.isBot && !shouldStepBotThisTick(player))) continue;
     const candidates = dynamicGrid.queryCircleRaw(player.x, player.y, B.PLAYER.RADIUS + 140);
     for (const mob of candidates) {
       if (mob._netType !== 'mob' || mob.dead) continue;
-      const solidKinds = ['boulder', 'cactusMob', 'jungleBush', 'sporeBarrel', 'vineWhip', 'seaSponge'];
-      if (!mob.segments && solidKinds.includes(mob.defId)) {
+      if (!mob.segments && SOLID_MOB_KINDS.has(mob.defId)) {
         const dx = player.x - mob.x;
         const dy = player.y - mob.y;
         const distance = Math.hypot(dx, dy);
@@ -2919,12 +2920,11 @@ function handleMobPlayerCollisions() {
 }
 
 function handlePetalPetalCollisions() {
-  const list = [...players.values()].filter(p => p.alive && B.BIOMES[B.getBiomeAt(p.x, p.y)].pvp);
+  const list = [...players.values()].filter(p => !p.isBot && p.alive && B.BIOMES[B.getBiomeAt(p.x, p.y)].pvp);
   for (let i = 0; i < list.length; i++) {
     for (let j = i + 1; j < list.length; j++) {
       const a = list[i];
       const b = list[j];
-      if (a.isBot || b.isBot) continue; // bots and players never clash petals
       if (a.squadId && a.squadId === b.squadId) continue;
       if (dist2(a.x, a.y, b.x, b.y) > 460 * 460) continue;
       for (const pa of a.petalWorld) {
@@ -3064,10 +3064,10 @@ function updateProjectiles(dt) {
     } else {
       // Mob projectiles are intercepted by orbiting petals first.
       let intercepted = false;
-      const nearbyPlayers = dynamicGrid.queryCircleRaw(projectile.x, projectile.y, 280)
-        .filter(entity => entity._netType === 'player' && entity.alive)
-        .map(entity => players.get(entity.id))
-        .filter(Boolean);
+      const nearbyPlayers = [];
+      for (const entity of dynamicGrid.queryCircleRaw(projectile.x, projectile.y, 280)) {
+        if (entity._netType === 'player' && entity.alive) nearbyPlayers.push(entity);
+      }
       for (const player of nearbyPlayers) {
         if (dist2(projectile.x, projectile.y, player.x, player.y) > 260 * 260) continue;
         for (const entry of player.petalWorld) {
