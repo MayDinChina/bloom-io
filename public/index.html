@@ -70,6 +70,7 @@
         <div><kbd>C</kbd><span>craft</span></div>
         <div><kbd>X</kbd><span>squad</span></div>
       </div>
+      <div class="touch-controls-hint">LEFT STICK MOVE · RIGHT STICK AIM + ATTACK · HOLD SHIELD TO DEFEND</div>
     </div>
   </div>
 
@@ -148,6 +149,18 @@
         <button id="squad-button" class="hud-button">SQUAD <kbd>X</kbd></button>
         <button id="mouse-button" class="hud-button">MOUSE FOLLOW <span id="mouse-toggle-state">OFF</span></button>
         <button id="sound-button" class="hud-button">SOUND <span id="sound-toggle-state">ON</span></button>
+      </div>
+
+      <div id="mobile-controls" class="mobile-controls" role="group" aria-label="Touch controls">
+        <button id="mobile-move-stick" class="mobile-stick" type="button" aria-label="Movement joystick">
+          <span class="stick-knob"></span>
+          <span class="stick-label">MOVE</span>
+        </button>
+        <button id="mobile-aim-stick" class="mobile-stick" type="button" aria-label="Aim and attack joystick">
+          <span class="stick-knob"></span>
+          <span class="stick-label">AIM · FIRE</span>
+        </button>
+        <button id="mobile-defense" class="mobile-defense" type="button" aria-pressed="false">SHIELD</button>
       </div>
 
       <div id="announcement" class="announcement"></div>

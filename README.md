@@ -24,6 +24,7 @@ Open `http://localhost:3000`.
 - **WASD / Arrow Keys** or **Mouse Follow** - move
 - **Left Click / Space** - attack ring
 - **Right Click / Shift** - defense ring
+- **Mobile:** left stick to move, right stick to aim and attack, hold **Shield** to defend
 - **1-0** - swap an active ring slot with the reserve bag
 - **R** - quick-swap the hovered or selected slot
 - **I** - inventory: click a backpack petal, then a ring slot to equip it (double-click to quick-equip)

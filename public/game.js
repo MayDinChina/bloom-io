@@ -17,6 +17,7 @@
     : io();
   const TAU = Math.PI * 2;
   const DPR = 1;
+  const isTouchDevice = navigator.maxTouchPoints > 0 || window.matchMedia('(pointer: coarse)').matches;
   const worldStatics = B.generateWorldStatics(B.STATIC_WORLD_SEED);
   const groundChunkCache = new Map();
   const GROUND_CHUNK_TILES = 4;
@@ -3437,10 +3438,97 @@
   // Input
   // -------------------------------------------------------------------------
   const MOVE_KEYS = new Set(['w', 'a', 's', 'd', 'arrowup', 'arrowleft', 'arrowdown', 'arrowright']);
+  const mobileTouch = {
+    move: { pointerId: null, active: false, x: 0, y: 0, centerX: 0, centerY: 0, maxOffset: 0, element: $('mobile-move-stick') },
+    aim: { pointerId: null, active: false, x: 0, y: 0, centerX: 0, centerY: 0, maxOffset: 0, element: $('mobile-aim-stick') },
+    defensePointerId: null,
+    defense: false
+  };
 
   function isUiBlocked() {
     return state.craft.open || state.squadOpen || state.inventoryOpen || (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA'));
   }
+
+  function updateMobileStick(stick, event) {
+    const maxOffset = stick.maxOffset;
+    let dx = event.clientX - stick.centerX;
+    let dy = event.clientY - stick.centerY;
+    const distance = Math.hypot(dx, dy);
+    if (distance > maxOffset) {
+      dx *= maxOffset / distance;
+      dy *= maxOffset / distance;
+    }
+    const magnitude = Math.hypot(dx, dy) / maxOffset;
+    if (magnitude < 0.12) {
+      stick.x = 0;
+      stick.y = 0;
+    } else {
+      stick.x = dx / maxOffset;
+      stick.y = dy / maxOffset;
+    }
+    const knob = stick.element.querySelector('.stick-knob');
+    knob.style.setProperty('--stick-x', dx + 'px');
+    knob.style.setProperty('--stick-y', dy + 'px');
+  }
+
+  function bindMobileStick(stick) {
+    stick.element.addEventListener('pointerdown', event => {
+      if (!state.joined || isUiBlocked() || !state.self || !state.self.alive || stick.pointerId !== null) return;
+      event.preventDefault();
+      stick.pointerId = event.pointerId;
+      stick.active = true;
+      const rect = stick.element.getBoundingClientRect();
+      stick.centerX = rect.left + rect.width / 2;
+      stick.centerY = rect.top + rect.height / 2;
+      stick.maxOffset = rect.width * 0.28;
+      stick.element.classList.add('active');
+      updateMobileStick(stick, event);
+      if (stick === mobileTouch.aim) {
+        sound.init();
+        sound.shoot();
+      }
+    });
+  }
+
+  function resetMobileStick(stick) {
+    stick.pointerId = null;
+    stick.active = false;
+    stick.x = 0;
+    stick.y = 0;
+    stick.maxOffset = 0;
+    stick.element.classList.remove('active');
+    const knob = stick.element.querySelector('.stick-knob');
+    knob.style.setProperty('--stick-x', '0px');
+    knob.style.setProperty('--stick-y', '0px');
+  }
+
+  bindMobileStick(mobileTouch.move);
+  bindMobileStick(mobileTouch.aim);
+
+  const mobileDefense = $('mobile-defense');
+  mobileDefense.addEventListener('pointerdown', event => {
+    if (!state.joined || isUiBlocked() || !state.self || !state.self.alive) return;
+    event.preventDefault();
+    mobileTouch.defensePointerId = event.pointerId;
+    mobileTouch.defense = true;
+    mobileDefense.setAttribute('aria-pressed', 'true');
+  });
+
+  window.addEventListener('pointermove', event => {
+    if (mobileTouch.move.pointerId === event.pointerId) updateMobileStick(mobileTouch.move, event);
+    else if (mobileTouch.aim.pointerId === event.pointerId) updateMobileStick(mobileTouch.aim, event);
+  });
+  function releaseMobilePointer(event) {
+    if (mobileTouch.move.pointerId === event.pointerId) resetMobileStick(mobileTouch.move);
+    else if (mobileTouch.aim.pointerId === event.pointerId) resetMobileStick(mobileTouch.aim);
+    if (mobileTouch.defensePointerId === event.pointerId) {
+      mobileTouch.defensePointerId = null;
+      mobileTouch.defense = false;
+      mobileDefense.setAttribute('aria-pressed', 'false');
+    }
+  }
+  window.addEventListener('pointerup', releaseMobilePointer);
+  window.addEventListener('pointercancel', releaseMobilePointer);
 
   function movementVector() {
     let x = 0;
@@ -3453,7 +3541,8 @@
       const length = Math.hypot(x, y);
       return { x: x / length, y: y / length };
     }
-    if (state.settings.mouseFollow && state.selfRender) {
+    if (mobileTouch.move.active) return { x: mobileTouch.move.x, y: mobileTouch.move.y };
+    if (!isTouchDevice && state.settings.mouseFollow && state.selfRender) {
       const dx = state.mouse.worldX - state.selfRender.x;
       const dy = state.mouse.worldY - state.selfRender.y;
       const length = Math.hypot(dx, dy);
@@ -3464,6 +3553,9 @@
 
   function aimAngle() {
     if (!state.selfRender) return 0;
+    if (mobileTouch.aim.active && (mobileTouch.aim.x || mobileTouch.aim.y)) {
+      return Math.atan2(mobileTouch.aim.y, mobileTouch.aim.x);
+    }
     return Math.atan2(state.mouse.worldY - state.selfRender.y, state.mouse.worldX - state.selfRender.x);
   }
 
@@ -3473,8 +3565,8 @@
     state.lastInputAt = now;
     const blocked = isUiBlocked() || !state.self || !state.self.alive;
     const move = blocked ? { x: 0, y: 0 } : movementVector();
-    const attack = !blocked && (state.mouse.left || state.keys.has(' '));
-    const defense = !blocked && (state.mouse.right || state.keys.has('shift'));
+    const attack = !blocked && (mobileTouch.aim.active || state.mouse.left || state.keys.has(' '));
+    const defense = !blocked && (mobileTouch.defense || state.mouse.right || state.keys.has('shift'));
     socket.emit('input', { mx: move.x, my: move.y, attack, defense, aim: aimAngle() });
   }
 
@@ -3543,7 +3635,16 @@
     state.keys.delete(event.key.toLowerCase());
   });
 
-  window.addEventListener('blur', () => { state.keys.clear(); state.mouse.left = false; state.mouse.right = false; });
+  window.addEventListener('blur', () => {
+    state.keys.clear();
+    state.mouse.left = false;
+    state.mouse.right = false;
+    resetMobileStick(mobileTouch.move);
+    resetMobileStick(mobileTouch.aim);
+    mobileTouch.defensePointerId = null;
+    mobileTouch.defense = false;
+    mobileDefense.setAttribute('aria-pressed', 'false');
+  });
 
   canvas.addEventListener('mousedown', event => {
     sound.init();
