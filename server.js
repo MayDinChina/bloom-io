@@ -33,6 +33,7 @@ app.use('/shared', express.static(path.join(__dirname, 'shared')));
 app.get('/health', (_req, res) => {
   const p = perfTotals;
   const n = Math.max(1, p.ticks);
+  const tickSamples = Array.from(recentTickDurations.subarray(0, recentTickDurationCount)).sort((a, b) => a - b);
   const mobsByZone = { starter: 0, medium: 0, mythic: 0, ultra: 0, special: 0 };
   for (const mob of mobs.values()) {
     const zoneId = B.getZoneId(mob.x, mob.y, mob.biome);
@@ -49,6 +50,11 @@ app.get('/health', (_req, res) => {
     ok: true, players: players.size, tick: tickNumber, mobs: mobs.size,
     zones: { mobsByZone, botsByBiome, botsByZone },
     accountStorage: dbPool ? 'postgres' : 'file',
+    recentTickMs: {
+      samples: tickSamples.length,
+      p95: tickSamples.length ? +tickSamples[Math.min(tickSamples.length - 1, Math.ceil(tickSamples.length * 0.95) - 1)].toFixed(2) : 0,
+      max: tickSamples.length ? +tickSamples[tickSamples.length - 1].toFixed(2) : 0
+    },
     perfMsPerTick: {
       players: +(p.players / n).toFixed(2), mobAI: +(p.mobAI / n).toFixed(2),
       separate: +(p.separate / n).toFixed(2), spawners: +(p.spawners / n).toFixed(2),
@@ -515,6 +521,9 @@ const projectileUpdateScratch = [];
 const effectUpdateScratch = [];
 const summonUpdateScratch = [];
 const perfTotals = { ticks: 0, players: 0, mobAI: 0, separate: 0, spawners: 0, collisions: 0, projectilesEffects: 0, snapshots: 0, total: 0 };
+const recentTickDurations = new Float32Array(400);
+let recentTickDurationCount = 0;
+let recentTickDurationCursor = 0;
 
 function nextId(prefix) { return prefix + (nextEntity++); }
 function randomRange(min, max) { return min + Math.random() * (max - min); }
@@ -4019,8 +4028,12 @@ function tick() {
     perfTotals.snapshots += performance.now() - phaseStart;
   }
 
+  const tickDuration = performance.now() - tickStart;
   perfTotals.ticks++;
-  perfTotals.total += performance.now() - tickStart;
+  perfTotals.total += tickDuration;
+  recentTickDurations[recentTickDurationCursor] = tickDuration;
+  recentTickDurationCursor = (recentTickDurationCursor + 1) % recentTickDurations.length;
+  recentTickDurationCount = Math.min(recentTickDurations.length, recentTickDurationCount + 1);
   bossListAccumulator += DT;
   if (bossListAccumulator >= 1) {
     bossListAccumulator = 0;
