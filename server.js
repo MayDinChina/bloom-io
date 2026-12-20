@@ -61,6 +61,7 @@ app.get('/health', (_req, res) => {
       p95: +(eventLoopDelay.percentile(95) / 1e6).toFixed(2),
       max: +(eventLoopDelay.max / 1e6).toFixed(2)
     },
+    tickBudget: { targetMs: +TICK_MS.toFixed(2), overBudgetCount: overBudgetTickCount },
     memoryMiB: {
       heapUsed: +(process.memoryUsage().heapUsed / 1048576).toFixed(1),
       rss: +(process.memoryUsage().rss / 1048576).toFixed(1)
@@ -535,6 +536,7 @@ const perfTotals = { ticks: 0, players: 0, mobAI: 0, separate: 0, spawners: 0, c
 const recentTickDurations = new Float32Array(400);
 let recentTickDurationCount = 0;
 let recentTickDurationCursor = 0;
+let overBudgetTickCount = 0;
 const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
 eventLoopDelay.enable();
 
@@ -4849,4 +4851,15 @@ httpServer.listen(PORT, () => {
   console.log(`world ${B.WORLD.SIZE}x${B.WORLD.SIZE} | ${B.PETALS.length} petals | ${B.MOBS.length} mobs | ${B.RARITIES.length} rarities`);
 });
 
-setInterval(tick, TICK_MS);
+// Keep the simulation from running catch-up bursts after a slow tick. A single
+// overload may lower simulation cadence briefly, but won't queue multiple
+// ticks and turn one frame spike into a sustained server freeze.
+function scheduleTick() {
+  const startedAt = performance.now();
+  try { tick(); }
+  catch (error) { console.error('Simulation tick failed:', error && error.stack ? error.stack : error); }
+  const elapsed = performance.now() - startedAt;
+  if (elapsed >= TICK_MS) overBudgetTickCount++;
+  setTimeout(scheduleTick, elapsed < TICK_MS ? TICK_MS - elapsed : TICK_MS);
+}
+setTimeout(scheduleTick, TICK_MS);
