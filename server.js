@@ -300,6 +300,11 @@ function loadAccountsFromFile() {
 }
 
 const accounts = { byName: {} };
+const dirtyAccountKeys = new Set();
+function markAccountDirty(accountName) {
+  const key = accountKey(accountName);
+  if (key) dirtyAccountKeys.add(key);
+}
 let accountsReady = Promise.resolve();
 
 // One-time migration (save v1 -> v2): remove the free starter Blade samples that
@@ -318,6 +323,7 @@ function migrateStarterBladeSamples() {
     data.active = strip(data.active);
     data.reserve = strip(data.reserve);
     data.v = 2;
+    markAccountDirty(acct.name);
     changed = true;
   }
   return changed;
@@ -365,8 +371,13 @@ if (dbPool) {
 let dbFlushTimer = null;
 let dbWriteInFlight = false;
 
-async function writeAccountsToDb() {
-  for (const [key, acct] of Object.entries(accounts.byName)) {
+async function writeAccountsToDb(keys) {
+  for (const key of keys) {
+    const acct = accounts.byName[key];
+    if (!acct) {
+      await dbPool.query('DELETE FROM bloom_accounts WHERE name_lower = $1', [key]);
+      continue;
+    }
     await dbPool.query(
       `INSERT INTO bloom_accounts (name_lower, name, salt, pass_hash, token, data, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -380,18 +391,22 @@ async function writeAccountsToDb() {
 }
 
 function scheduleDbFlush() {
-  if (dbFlushTimer) return;
+  if (dbFlushTimer || !dirtyAccountKeys.size) return;
   dbFlushTimer = setTimeout(async () => {
     dbFlushTimer = null;
     if (!dbPool) return;
     if (dbWriteInFlight) { scheduleDbFlush(); return; }
+    const keys = [...dirtyAccountKeys];
+    dirtyAccountKeys.clear();
     dbWriteInFlight = true;
     try {
-      await writeAccountsToDb();
+      await writeAccountsToDb(keys);
     } catch (err) {
-      console.error('Failed to save accounts to database:', err.message);
+      for (const key of keys) dirtyAccountKeys.add(key);
+      console.error('Failed to save changed accounts to database:', err.message);
     }
     dbWriteInFlight = false;
+    if (dirtyAccountKeys.size) scheduleDbFlush();
   }, 500);
   if (typeof dbFlushTimer.unref === 'function') dbFlushTimer.unref();
 }
@@ -463,6 +478,7 @@ function savePlayerData(player) {
   if (!acct) return;
   acct.data = serializePlayerSave(player);
   acct.updatedAt = Date.now();
+  markAccountDirty(player.accountName);
 }
 
 function saveOnlineAccounts() {
