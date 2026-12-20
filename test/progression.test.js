@@ -127,7 +127,7 @@ test('all biome bot assignments retain exact-count zone coverage', () => {
   assert.equal(B.SPAWNING.BOT_COUNT_PER_BIOME, 10);
   assert.equal(B.SPAWNING.BOT_FAR_UPDATE_TICKS, 40);
   assert.equal(B.SPAWNING.BOT_NEAR_UPDATE_TICKS, 4);
-  assert.equal(B.SPAWNING.MOB_BOT_ZONE_UPDATE_TICKS, 8);
+  assert.equal(B.SPAWNING.MOB_BOT_ZONE_UPDATE_TICKS, 12);
   assert.equal(B.SPAWNING.BOT_SPAWN_BATCH, 4);
   assert.equal(B.SPAWNING.BOT_LOCAL_MOB_CAP, 4);
   assert.equal(B.SPAWNING.MAX_MOBS, 900);
