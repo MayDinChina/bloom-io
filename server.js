@@ -248,6 +248,7 @@ const squads = new Map();
 const combatEvents = [];
 const dynamicGrid = new SpatialGrid(420, true);
 const pickupPlayerGrid = new SpatialGrid(420);
+const pickupCandidatesScratch = [];
 
 // ---------------------------------------------------------------------------
 // Accounts: signup / login with salted password hashes and saved progress.
@@ -3129,7 +3130,7 @@ function handleMobPlayerCollisions() {
 }
 
 function handlePetalPetalCollisions() {
-  const list = [...players.values()].filter(p => !p.isBot && p.alive && B.BIOMES[B.getBiomeAt(p.x, p.y)].pvp);
+  const list = aliveHumansCache.filter(p => B.BIOMES[B.getBiomeAt(p.x, p.y)].pvp);
   for (let i = 0; i < list.length; i++) {
     for (let j = i + 1; j < list.length; j++) {
       const a = list[i];
@@ -3467,16 +3468,18 @@ function updateSummons(dt) {
   for (const summon of processing) {
     const owner = players.get(summon.ownerId);
     if (!owner || !owner.alive) { summons.delete(summon.id); continue; }
-    summon.life -= dt;
+    if (owner.isBot && !shouldStepBotThisTick(owner)) continue;
+    const simDt = owner.isBot ? botStepDt(owner) : dt;
+    summon.life -= simDt;
     if (summon.life <= 0) { summons.delete(summon.id); continue; }
-    summon.attackTimer -= dt;
+    summon.attackTimer -= simDt;
     const target = nearestMobTo(summon.x, summon.y, 520);
     if (target) {
       const d = B.distance(summon.x, summon.y, target.x, target.y);
       if (d > target.radius + summon.radius + 5) {
         const angle = Math.atan2(target.y - summon.y, target.x - summon.x);
-        summon.x += Math.cos(angle) * summon.speed * dt;
-        summon.y += Math.sin(angle) * summon.speed * dt;
+        summon.x += Math.cos(angle) * summon.speed * simDt;
+        summon.y += Math.sin(angle) * summon.speed * simDt;
         summon.angle = angle;
       } else if (summon.attackTimer <= 0) {
         summon.attackTimer = summon.kind === 'tornado' ? 0.35 : 0.7;
@@ -3493,12 +3496,12 @@ function updateSummons(dt) {
       const d = B.distance(summon.x, summon.y, owner.x, owner.y);
       if (d > 90) {
         const angle = Math.atan2(owner.y - summon.y, owner.x - summon.x);
-        summon.x += Math.cos(angle) * summon.speed * dt;
-        summon.y += Math.sin(angle) * summon.speed * dt;
+        summon.x += Math.cos(angle) * summon.speed * simDt;
+        summon.y += Math.sin(angle) * summon.speed * simDt;
         summon.angle = angle;
       } else if (summon.kind === 'tornado') {
-        summon.x += Math.cos(worldTime + summon.id.length) * 40 * dt;
-        summon.y += Math.sin(worldTime * 1.3) * 40 * dt;
+        summon.x += Math.cos(worldTime + summon.id.length) * 40 * simDt;
+        summon.y += Math.sin(worldTime * 1.3) * 40 * simDt;
       }
     }
     resolveStaticCollisions(summon, summon.radius * 0.5);
@@ -3528,7 +3531,7 @@ function updatePickups(dt) {
     pickup.vx *= Math.max(0, 1 - localDt * 4);
     pickup.vy *= Math.max(0, 1 - localDt * 4);
     let collected = false;
-    const nearbyPlayers = pickupPlayerGrid.queryCircleRaw(pickup.x, pickup.y, maxPickupRadius);
+    const nearbyPlayers = pickupPlayerGrid.queryCircleRawInto(pickupCandidatesScratch, pickup.x, pickup.y, maxPickupRadius);
     if (nearbyPlayers.length > 1) {
       nearbyPlayers.sort((a, b) => a._pickupOrder - b._pickupOrder);
     }
