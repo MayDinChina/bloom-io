@@ -1147,7 +1147,7 @@ function spawnMobsNearPlayer(player) {
   // Bots keep only a small local population so their home zones stay alive
   // (they fight and loot) without inflating the global mob count.
   const zoneCap = B.ZONE_DENSITY_CAP[B.getZoneId(player.x, player.y)] || 85;
-  const cap = player.isBot ? Math.min(10, zoneCap) : zoneCap;
+  const cap = player.isBot ? Math.min(B.SPAWNING.BOT_LOCAL_MOB_CAP, zoneCap) : zoneCap;
   if (nearby >= cap || mobs.size >= B.SPAWNING.MAX_MOBS) return;
   for (let attempt = 0; attempt < 12; attempt++) {
     const angle = Math.random() * Math.PI * 2;

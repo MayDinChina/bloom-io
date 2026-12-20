@@ -148,7 +148,7 @@
   });
 
   const SPAWNING = Object.freeze({
-    MAX_MOBS: 1600,
+    MAX_MOBS: 900,
     PER_BIOME_TARGET: 90,
     MIN_PLAYER_DISTANCE: 360,
     MAX_PLAYER_DISTANCE: 1500,
@@ -163,7 +163,8 @@
     BOT_FAR_UPDATE_TICKS: 40,
     BOT_NEAR_UPDATE_TICKS: 4,
     MOB_BOT_ZONE_UPDATE_TICKS: 8,
-    BOT_SPAWN_BATCH: 8
+    BOT_SPAWN_BATCH: 4,
+    BOT_LOCAL_MOB_CAP: 4
   });
 
   const SUPER_LOOT = Object.freeze({
