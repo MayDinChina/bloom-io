@@ -49,6 +49,7 @@ app.get('/health', (_req, res) => {
   }
   res.json({
     ok: true, players: players.size, tick: tickNumber, mobs: mobs.size,
+    projectiles: projectiles.size, effects: effects.size, pickups: pickups.size, summons: summons.size,
     zones: { mobsByZone, botsByBiome, botsByZone },
     accountStorage: dbPool ? 'postgres' : 'file',
     recentTickMs: {
@@ -4008,7 +4009,7 @@ function tick() {
           if (player.isBot) nearBot = true;
           else { nearHuman = true; break; }
         }
-        if (!nearHuman) stepPeriod = nearBot ? B.SPAWNING.BOT_NEAR_UPDATE_TICKS : B.SPAWNING.BOT_FAR_UPDATE_TICKS;
+        if (!nearHuman) stepPeriod = nearBot ? B.SPAWNING.MOB_BOT_ZONE_UPDATE_TICKS : B.SPAWNING.BOT_FAR_UPDATE_TICKS;
         mob._nextAIStepAt = tickNumber + stepPeriod;
       }
       updateMobAI(mob, DT * stepPeriod);

@@ -125,8 +125,9 @@ test('zone mob picks match biome, rarity band, and special roster', () => {
 
 test('all biome bot assignments retain exact-count zone coverage', () => {
   assert.equal(B.SPAWNING.BOT_COUNT_PER_BIOME, 10);
-  assert.equal(B.SPAWNING.BOT_FAR_UPDATE_TICKS, 20);
+  assert.equal(B.SPAWNING.BOT_FAR_UPDATE_TICKS, 40);
   assert.equal(B.SPAWNING.BOT_NEAR_UPDATE_TICKS, 4);
+  assert.equal(B.SPAWNING.MOB_BOT_ZONE_UPDATE_TICKS, 8);
   assert.equal(B.SPAWNING.BOT_SPAWN_BATCH, 8);
   assert.deepEqual(new Set(B.BOT_ZONE_CYCLE), new Set(['starter', 'medium', 'mythic', 'ultra', 'special']));
   for (const biome of B.BIOME_LIST) {
